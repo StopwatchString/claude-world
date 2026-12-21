@@ -1,0 +1,125 @@
+#include "app/window.h"
+#include "astro/time.h"
+#include "geo/geo.h"
+#include "input/controller_input.h"
+#include "render/renderer.h"
+
+#include "Foundation/Foundation.hpp"
+
+#include <simd/simd.h>
+
+#include <chrono>
+#include <cstdlib>
+#include <cstdint>
+#include <format>
+#include <iostream>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace {
+
+constexpr float kCameraDistance = 3.4f;
+constexpr float kFovYDegrees = 40.0f;
+constexpr double kTitleRefreshSeconds = 0.5;
+
+/// @brief Starting orientation: identity, so lat 0 / lon 0 faces the camera.
+simd_quatf initial_orientation()
+{
+    return simd_quaternion(0.0f, simd_make_float3(0.0f, 0.0f, 1.0f));
+}
+
+/// @brief Applies yaw/pitch (degrees, in view space) to `orientation`.
+/// The camera sits on +X looking at the origin with +Z up, so view-up is
+/// world +Z and view-right is world +Y.
+simd_quatf apply_rotation(const simd_quatf orientation, const float yaw_deg, const float pitch_deg)
+{
+    const simd_quatf yaw = simd_quaternion(static_cast<float>(geo::to_radians(yaw_deg)),
+                                           simd_make_float3(0.0f, 0.0f, 1.0f));
+    // Rotating +X about +Y by a negative angle lifts the front surface.
+    const simd_quatf pitch = simd_quaternion(static_cast<float>(geo::to_radians(-pitch_deg)),
+                                             simd_make_float3(0.0f, 1.0f, 0.0f));
+    return simd_normalize(simd_mul(simd_mul(yaw, pitch), orientation));
+}
+
+/// @brief Camera, sun and orientation for one frame.
+render::FrameParams make_frame_params(const simd_quatf orientation)
+{
+    return render::FrameParams{
+        .sphere_orientation = orientation,
+        .camera_pos = simd_make_float3(kCameraDistance, 0.0f, 0.0f),
+        .sun_dir = simd_make_float3(1.0f, -0.7f, 0.5f),
+        .fov_y_radians = static_cast<float>(geo::to_radians(kFovYDegrees)),
+    };
+}
+
+/// @brief Builds the window title from live status.
+std::string make_title(const input::ControllerInput& input, const double fps)
+{
+    return std::format("World Renderer  |  controller: {}  |  trackpad: {} ticks/pad ({} deg each)  |  {:.0f} fps",
+                       input.connected() ? "connected" : "not found", input.ticks_across_pad(),
+                       input::ControllerInput::kDegreesPerTick, fps);
+}
+
+} // namespace
+
+int main(const int argc, const char* const argv[])
+{
+    NS::SharedPtr<NS::AutoreleasePool> startup_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+
+    std::optional<render::Renderer> renderer = render::Renderer::create();
+    if (!renderer)
+        return 1;
+
+    // --capture <file.png> [yaw_deg pitch_deg]: render one frame offscreen and exit.
+    if (argc >= 3 && std::string_view(argv[1]) == "--capture") {
+        const float yaw = argc >= 5 ? std::strtof(argv[3], nullptr) : 0.0f;
+        const float pitch = argc >= 5 ? std::strtof(argv[4], nullptr) : 0.0f;
+        const render::FrameParams params = make_frame_params(apply_rotation(initial_orientation(), yaw, pitch));
+        const bool ok = renderer->capture_png(params, 1280, 800, argv[2]);
+        std::cout << std::format("capture {}: {}\n", argv[2], ok ? "written" : "FAILED");
+        return ok ? 0 : 1;
+    }
+    std::optional<app::Window> window = app::Window::create("World Renderer", 1280, 800, renderer->layer());
+    if (!window) {
+        std::cerr << "main: failed to create window\n";
+        return 1;
+    }
+
+    const double jd = astro::julian_date(std::chrono::system_clock::now());
+    std::cout << std::format("UTC now: JD {:.5f}, GMST {:.3f} deg\n", jd, astro::gmst_degrees(jd));
+    std::cout << "controls: right stick = rotate, right trackpad = 1 deg detents, "
+                 "d-pad up/down = trackpad sensitivity, A = reset, Esc = quit\n";
+
+    input::ControllerInput input;
+    simd_quatf orientation = initial_orientation();
+    std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+    double title_timer = 0.0;
+    uint32_t frames = 0;
+
+    while (!window->should_close()) {
+        NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+        window->poll_events();
+
+        const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+        const float dt = std::chrono::duration<float>(now - last).count();
+        last = now;
+
+        const input::FrameInput in = input.update(dt);
+        if (in.reset)
+            orientation = initial_orientation();
+        orientation = apply_rotation(orientation, in.yaw_deg, in.pitch_deg);
+
+        const app::PixelSize size = window->pixel_size();
+        renderer->draw_frame(make_frame_params(orientation), size.width, size.height);
+
+        ++frames;
+        title_timer += dt;
+        if (title_timer >= kTitleRefreshSeconds) {
+            window->set_title(make_title(input, frames / title_timer));
+            title_timer = 0.0;
+            frames = 0;
+        }
+    }
+    return 0;
+}
