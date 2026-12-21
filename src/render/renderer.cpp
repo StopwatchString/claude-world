@@ -181,6 +181,15 @@ std::optional<Renderer> Renderer::create(const RendererAssets& assets)
     return r;
 }
 
+bool Renderer::set_day_texture(const std::string& path)
+{
+    NS::SharedPtr<MTL::Texture> texture = load_texture(m_device.get(), m_queue.get(), path);
+    if (!texture)
+        return false;
+    m_day = std::move(texture);
+    return true;
+}
+
 CA::MetalLayer* Renderer::layer() const
 {
     return m_layer.get();

@@ -18,7 +18,8 @@ with zoom.
 - `build/world-renderer [--capture out.png] [--utc 2026-12-21T17:00:00Z]
   [--view lat lon alt_km] [--grid]`. `--capture` renders one frame offscreen
   to a PNG; use it to check visual changes (screen capture of the live window
-  needs a Screen Recording permission the terminal may not have).
+  needs Screen Recording permission for the terminal; Ghostty has it now, so
+  `screencapture -x` of the live window also works).
 - Shaders are MSL source compiled at runtime (`src/render/shaders.cpp`), since
   full Xcode (offline `metal` compiler, GPU debugger) is not installed yet.
 - Steam Controller library: separate repo, built via its own Makefile
@@ -60,6 +61,9 @@ with zoom.
 - Triggers: zoom (right in, left out), 19 km to 765,000 km altitude.
 - Y: lat/long grid (15/5/1 deg by altitude) plus sub-solar (yellow) and
   sub-lunar (white) markers.
+- Left trackpad left/right: time, one step per detent (haptic tick on the
+  left pad). D-pad left/right: step size (1 min .. 30 days, default 10 min).
+  B: back to live time. Crossing a month swaps in that month's Blue Marble.
 - D-pad up/down: trackpad ticks across the pad (sensitivity), x1.25 per press.
 - A: reset the camera. Esc / Cmd-Q / close: quit.
 

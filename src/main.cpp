@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <format>
+#include <iterator>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -32,6 +33,20 @@ constexpr double kDegreesPerPadTick = 1.0;
 constexpr double kZoomPerSecond = 1.6;          ///< log-scale rate at full trigger
 constexpr double kTitleRefreshSeconds = 0.5;
 constexpr std::string_view kEphemerisPath = "assets/de440s.bsp";
+
+/// @brief Time per left-trackpad detent, selected with the D-pad.
+struct TimeStep {
+    std::chrono::seconds size;
+    std::string_view label;
+};
+constexpr TimeStep kTimeSteps[] = {
+    {std::chrono::seconds(60), "1 min"},       {std::chrono::seconds(600), "10 min"},
+    {std::chrono::seconds(3600), "1 hour"},    {std::chrono::seconds(6 * 3600), "6 hours"},
+    {std::chrono::seconds(86400), "1 day"},    {std::chrono::seconds(7 * 86400), "1 week"},
+    {std::chrono::seconds(30 * 86400), "30 days"},
+};
+constexpr int32_t kTimeStepCount = static_cast<int32_t>(std::size(kTimeSteps));
+constexpr int32_t kDefaultTimeStep = 1;
 
 /// @brief Command-line options.
 struct Options {
@@ -120,14 +135,30 @@ render::FrameParams make_frame_params(const app::OrbitCamera& camera, const astr
     };
 }
 
-/// @brief Builds the window title from live status.
-std::string make_title(const std::chrono::system_clock::time_point utc, const app::OrbitCamera& camera,
-                       const input::ControllerInput& input, const double fps)
+/// @brief Formats an offset from live time, e.g. "live" or "+2d 03:10".
+std::string format_offset(const std::chrono::system_clock::duration offset)
 {
-    return std::format("World Renderer  |  {}  |  over {:.1f}, {:.1f}  alt {:.0f} km  |  controller: {}, "
-                       "trackpad {} ticks  |  {:.0f} fps",
-                       format_utc(utc), camera.over.lat_deg, camera.over.lon_deg, camera.altitude * kEarthRadiusKm,
-                       input.connected() ? "connected" : "not found", input.ticks_across_pad(), fps);
+    const int64_t total = std::chrono::duration_cast<std::chrono::seconds>(offset).count();
+    if (std::llabs(total) < 30)
+        return "live";
+    const int64_t minutes = std::llabs(total) / 60;
+    const int64_t days = minutes / 1440;
+    const std::string sign = total < 0 ? "-" : "+";
+    if (days > 0)
+        return std::format("{}{}d {:02d}:{:02d}", sign, days, (minutes / 60) % 24, minutes % 60);
+    return std::format("{}{:02d}:{:02d}", sign, minutes / 60, minutes % 60);
+}
+
+/// @brief Builds the window title from live status.
+std::string make_title(const std::chrono::system_clock::time_point utc, const std::chrono::system_clock::duration offset,
+                       const TimeStep& step, const app::OrbitCamera& camera, const input::ControllerInput& input,
+                       const double fps)
+{
+    return std::format("World Renderer  |  {} ({}, step {})  |  over {:.1f}, {:.1f}  alt {:.0f} km  |  "
+                       "controller: {}, trackpad {} ticks  |  {:.0f} fps",
+                       format_utc(utc), format_offset(offset), step.label, camera.over.lat_deg, camera.over.lon_deg,
+                       camera.altitude * kEarthRadiusKm, input.connected() ? "connected" : "not found",
+                       input.ticks_across_pad(), fps);
 }
 
 } // namespace
@@ -182,14 +213,18 @@ int main(const int argc, const char* const argv[])
         return 1;
     }
     std::cout << "controls: right stick / right trackpad = orbit, triggers = zoom, Y = lat/long grid, "
-                 "d-pad up/down = trackpad sensitivity, A = reset, Esc = quit\n"
+                 "left trackpad left/right = time, d-pad left/right = time step, B = live time, "
+                 "d-pad up/down = trackpad sensitivity, A = reset camera, Esc = quit\n"
               << std::flush;
 
     input::ControllerInput input;
     app::OrbitCamera camera = initial;
     bool grid = options->grid;
-    // With --utc the clock runs forward from that instant; otherwise it is live.
-    const std::chrono::system_clock::duration clock_offset = start_utc - std::chrono::system_clock::now();
+    // Displayed time = wall clock + offset. --utc and the left trackpad move
+    // the offset; B (live) zeroes it. The clock always keeps running.
+    std::chrono::system_clock::duration clock_offset = start_utc - std::chrono::system_clock::now();
+    int32_t time_step = kDefaultTimeStep;
+    std::string day_texture = day_texture_for(start_utc);
     std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
     double title_timer = 0.0;
     uint32_t frames = 0;
@@ -201,11 +236,20 @@ int main(const int argc, const char* const argv[])
         const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
         const float dt = std::chrono::duration<float>(now - last).count();
         last = now;
+        const input::FrameInput in = input.update(dt);
+        time_step = std::clamp(time_step + in.time_scale_change, 0, kTimeStepCount - 1);
+        if (in.live_time)
+            clock_offset = std::chrono::system_clock::duration::zero();
+        clock_offset += kTimeSteps[time_step].size * in.time_steps;
+
         const std::chrono::system_clock::time_point utc = std::chrono::system_clock::now() + clock_offset;
         if (std::optional<astro::SunMoon> current = astro::sun_moon(*ephemeris, utc))
             sky = current;
+        if (const std::string wanted = day_texture_for(utc); wanted != day_texture) {
+            if (renderer->set_day_texture(wanted))
+                day_texture = wanted;
+        }
 
-        const input::FrameInput in = input.update(dt);
         if (in.reset)
             camera = initial;
         if (in.toggle_grid)
@@ -224,7 +268,8 @@ int main(const int argc, const char* const argv[])
         ++frames;
         title_timer += dt;
         if (title_timer >= kTitleRefreshSeconds) {
-            window->set_title(make_title(utc, camera, input, frames / title_timer));
+            window->set_title(
+                make_title(utc, clock_offset, kTimeSteps[time_step], camera, input, frames / title_timer));
             title_timer = 0.0;
             frames = 0;
         }

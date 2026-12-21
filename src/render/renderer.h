@@ -65,6 +65,10 @@ public:
     Renderer(Renderer&& other) noexcept;
     Renderer& operator=(Renderer&& other) noexcept;
 
+    /// @brief Replaces the day-side surface texture (e.g. on a month change).
+    /// @return false (keeping the old texture) if the file cannot be loaded.
+    [[nodiscard]] bool set_day_texture(const std::string& path);
+
     /// @brief The layer to attach to a window's content view.
     [[nodiscard]] CA::MetalLayer* layer() const;
 

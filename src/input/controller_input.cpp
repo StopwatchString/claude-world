@@ -50,9 +50,8 @@ ControllerInput& ControllerInput::operator=(ControllerInput&& other) noexcept
         m_reconnect_timer = other.m_reconnect_timer;
         m_ticks_across_pad = other.m_ticks_across_pad;
         m_prev_buttons = other.m_prev_buttons;
-        m_pad_was_touched = other.m_pad_was_touched;
-        m_pad_last = other.m_pad_last;
-        m_pad_accum = other.m_pad_accum;
+        m_right_pad = other.m_right_pad;
+        m_left_pad = other.m_left_pad;
     }
     return *this;
 }
@@ -62,8 +61,11 @@ FrameInput ControllerInput::update(const float dt_seconds)
     FrameInput out{.stick = simd_make_float2(0.0f, 0.0f),
                    .pad_steps_x = 0,
                    .pad_steps_y = 0,
+                   .time_steps = 0,
+                   .time_scale_change = 0,
                    .zoom = 0.0f,
                    .reset = false,
+                   .live_time = false,
                    .toggle_grid = false};
 
     if (!m_controller) {
@@ -82,10 +84,18 @@ FrameInput ControllerInput::update(const float dt_seconds)
 
     out.stick = shape_stick(state.rightStick);
     out.zoom = state.rightTrigger - state.leftTrigger;
-    apply_trackpad(state.rightTrackpad, dt_seconds, out);
+    const simd_int2 orbit = track_pad(state.rightTrackpad, sc::Pad::Right, dt_seconds, m_right_pad);
+    out.pad_steps_x = orbit.x;
+    out.pad_steps_y = orbit.y;
+    out.time_steps = track_pad(state.leftTrackpad, sc::Pad::Left, dt_seconds, m_left_pad).x;
 
     // Buttons.
     out.reset = pressed(state.buttons, m_prev_buttons, sc::Button::A);
+    out.live_time = pressed(state.buttons, m_prev_buttons, sc::Button::B);
+    if (pressed(state.buttons, m_prev_buttons, sc::Button::DpadRight))
+        out.time_scale_change += 1;
+    if (pressed(state.buttons, m_prev_buttons, sc::Button::DpadLeft))
+        out.time_scale_change -= 1;
     out.toggle_grid = pressed(state.buttons, m_prev_buttons, sc::Button::Y);
     const bool up = pressed(state.buttons, m_prev_buttons, sc::Button::DpadUp);
     const bool down = pressed(state.buttons, m_prev_buttons, sc::Button::DpadDown);
@@ -99,44 +109,43 @@ FrameInput ControllerInput::update(const float dt_seconds)
     return out;
 }
 
-void ControllerInput::apply_trackpad(const sc::TrackpadState& pad, const float dt_seconds,
-                                     FrameInput& out)
+simd_int2 ControllerInput::track_pad(const sc::TrackpadState& pad, const sc::Pad side, const float dt_seconds,
+                                    PadDetents& detents)
 {
     const simd_float2 pos = simd_make_float2(pad.pos.x, pad.pos.y);
     if (!pad.touched) {
-        m_pad_was_touched = false;
-        return;
+        detents.was_touched = false;
+        return simd_make_int2(0, 0);
     }
-    if (!m_pad_was_touched) {
+    if (!detents.was_touched) {
         // New touch: start measuring from here, never jump.
-        m_pad_was_touched = true;
-        m_pad_last = pos;
-        m_pad_accum = simd_make_float2(0.0f, 0.0f);
-        return;
+        detents.was_touched = true;
+        detents.last = pos;
+        detents.accum = simd_make_float2(0.0f, 0.0f);
+        return simd_make_int2(0, 0);
     }
 
-    m_pad_accum += pos - m_pad_last;
-    m_pad_last = pos;
+    detents.accum += pos - detents.last;
+    detents.last = pos;
 
     const float tick = tick_length();
-    const float steps_x = std::trunc(m_pad_accum.x / tick);
-    const float steps_y = std::trunc(m_pad_accum.y / tick);
-    m_pad_accum.x -= steps_x * tick;
-    m_pad_accum.y -= steps_y * tick;
-
-    out.pad_steps_x += static_cast<int32_t>(steps_x);
-    out.pad_steps_y += static_cast<int32_t>(steps_y);
+    const float steps_x = std::trunc(detents.accum.x / tick);
+    const float steps_y = std::trunc(detents.accum.y / tick);
+    detents.accum.x -= steps_x * tick;
+    detents.accum.y -= steps_y * tick;
 
     const uint32_t ticks = static_cast<uint32_t>(std::fabs(steps_x) + std::fabs(steps_y));
-    if (ticks == 0 || !m_controller)
-        return;
-    // One pulse per tick, spread across the frame so a fast swipe still
-    // feels like a run of detents rather than one buzz.
-    const uint16_t count = static_cast<uint16_t>(std::min<uint32_t>(ticks, kMaxTicksPerFrame));
-    const float frame_us = dt_seconds * 1.0e6f;
-    const float gap = frame_us / static_cast<float>(count) - static_cast<float>(kTickOnUs);
-    const uint16_t gap_us = static_cast<uint16_t>(std::clamp(gap, static_cast<float>(kMinTickGapUs), 20000.0f));
-    static_cast<void>(m_controller->pulse(sc::Pad::Right, kTickOnUs, gap_us, count));
+    if (ticks != 0 && m_controller) {
+        // One pulse per tick, spread across the frame so a fast swipe still
+        // feels like a run of detents rather than one buzz.
+        const uint16_t count = static_cast<uint16_t>(std::min<uint32_t>(ticks, kMaxTicksPerFrame));
+        const float frame_us = dt_seconds * 1.0e6f;
+        const float gap = frame_us / static_cast<float>(count) - static_cast<float>(kTickOnUs);
+        const uint16_t gap_us =
+            static_cast<uint16_t>(std::clamp(gap, static_cast<float>(kMinTickGapUs), 20000.0f));
+        static_cast<void>(m_controller->pulse(side, kTickOnUs, gap_us, count));
+    }
+    return simd_make_int2(static_cast<int32_t>(steps_x), static_cast<int32_t>(steps_y));
 }
 
 bool ControllerInput::connected() const

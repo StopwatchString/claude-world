@@ -14,22 +14,32 @@ namespace input {
 ///        "grab the planet" semantics: +x moves the surface facing the camera
 ///        right on screen, +y moves it up.
 struct FrameInput {
-    simd_float2 stick; ///< right stick after deadzone/curve, -1..1 per axis
-    int32_t pad_steps_x; ///< whole trackpad detents crossed this frame
+    simd_float2 stick;   ///< right stick after deadzone/curve, -1..1 per axis
+    int32_t pad_steps_x; ///< right trackpad detents crossed this frame
     int32_t pad_steps_y;
+    int32_t time_steps;  ///< left trackpad detents along x (+ = forward in time)
+    int32_t time_scale_change; ///< D-pad right/left: +1 / -1 larger/smaller time step
     float zoom;          ///< right trigger - left trigger, -1..1 (+ = closer)
     bool reset;          ///< A: restore the initial camera
+    bool live_time;      ///< B: jump back to the live UTC clock
     bool toggle_grid;    ///< Y: lat/long lines and sub-solar/lunar markers
 };
 
-/// @brief Turns Steam Controller state into rotation input.
+/// @brief Detent tracking state for one trackpad.
+struct PadDetents {
+    bool was_touched;
+    simd_float2 last;  ///< finger position last frame
+    simd_float2 accum; ///< travel not yet turned into whole ticks
+};
+
+/// @brief Turns Steam Controller state into camera and time input.
 ///
-/// Right stick: continuous motion, reported as a shaped -1..1 value.
-/// Right trackpad: segmented ("detent") motion. Finger travel accumulates,
-/// and every `tick_length()` of travel along an axis emits exactly one step
-/// plus one haptic tick on the right pad, so every click you feel is one
-/// step on screen. Triggers zoom. D-pad up/down changes the number of ticks
-/// across the pad (sensitivity); A resets the camera; Y toggles the grid.
+/// Trackpads are segmented ("detent") inputs: finger travel accumulates, and
+/// every `tick_length()` of travel along an axis emits exactly one step plus
+/// one haptic tick on that pad, so every click you feel is one step.
+/// Right stick and right trackpad: orbit. Left trackpad left/right: time.
+/// Triggers: zoom. D-pad up/down: ticks across the pad (sensitivity); D-pad
+/// left/right: time step size. A: reset camera; B: live time; Y: grid.
 /// If no controller is connected, it retries opening one every few seconds.
 class ControllerInput final {
 public:
@@ -56,17 +66,18 @@ private:
     /// @brief Trackpad travel (normalized pad units) per tick.
     [[nodiscard]] float tick_length() const;
 
-    /// @brief Converts trackpad travel into whole ticks and fires the haptic
-    ///        pulses for them. Adds the resulting steps to `out`.
-    void apply_trackpad(const sc::TrackpadState& pad, float dt_seconds, FrameInput& out);
+    /// @brief Converts travel on one trackpad into whole ticks and fires one
+    ///        haptic pulse per tick on that pad.
+    /// @return Ticks crossed along x and y this frame (signed).
+    [[nodiscard]] simd_int2 track_pad(const sc::TrackpadState& pad, sc::Pad side, float dt_seconds,
+                                      PadDetents& detents);
 
     std::optional<sc::Controller> m_controller;
     float m_reconnect_timer = 0.0f;
     uint32_t m_ticks_across_pad = 60;
     uint32_t m_prev_buttons = 0;
-    bool m_pad_was_touched = false;
-    simd_float2 m_pad_last = {0.0f, 0.0f};
-    simd_float2 m_pad_accum = {0.0f, 0.0f};
+    PadDetents m_right_pad = {};
+    PadDetents m_left_pad = {};
 };
 
 } // namespace input

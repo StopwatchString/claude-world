@@ -96,13 +96,14 @@ fragment float4 earth_fs(SphereOut in [[stage_in]],
     const float direct = max(ndl, 0.0);
     const float day = smoothstep(-0.12, 0.08, ndl); // soft twilight band
 
-    // Day side: diffuse plus a sun glint on water. Blue Marble water is
-    // blue-dominant and dark; forests are dark too but green-dominant.
+    // Day side: diffuse plus a sun glint on water. Water is told apart by
+    // chromaticity (blue share of the color), which is stable even in the
+    // very dark deep ocean; forests are dark too but green-dominant.
     const float lum = dot(albedo, float3(0.2126, 0.7152, 0.0722));
-    const float water = smoothstep(0.01, 0.04, albedo.b - albedo.g) * smoothstep(0.02, 0.05, albedo.b - albedo.r) *
-                        smoothstep(0.3, 0.12, lum);
-    const float glint = pow(max(dot(reflect(-l, n), v), 0.0), 60.0) * water * direct;
-    float3 color = albedo * (direct * 1.05 + 0.015) + float3(1.0, 0.95, 0.85) * glint * 0.6;
+    const float blueness = albedo.b / max(albedo.r + albedo.g + albedo.b, 1e-4);
+    const float water = smoothstep(0.42, 0.52, blueness) * smoothstep(0.35, 0.15, lum);
+    const float glint = pow(max(dot(reflect(-l, n), v), 0.0), 180.0) * water * direct;
+    float3 color = albedo * (direct * 1.3 + 0.015) + float3(1.0, 0.95, 0.85) * glint * 0.3;
 
     // Night side: city lights (Black Marble), faded out across twilight.
     color += lights * lights * 1.4 * (1.0 - day);
