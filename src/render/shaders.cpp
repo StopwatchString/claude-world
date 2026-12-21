@@ -450,15 +450,6 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
         color = mix(color, float3(0.35, 0.9, 1.0), minutes * 0.45);  // arc-minutes: cyan
         color = mix(color, float3(0.95, 0.95, 1.0), deg * 0.6);      // degrees: white
         color = mix(color, float3(1.0, 0.8, 0.3), major * 0.85);     // equator, prime meridian
-
-        // Sub-solar and sub-lunar markers.
-        const float3 n = float3(cos(lat) * cos(lon), cos(lat) * sin(lon), sin(lat));
-        const float px = max(w_lat, 1e-7);
-        const float sun_d = acos(clamp(dot(n, sun), -1.0, 1.0));
-        const float moon_d = acos(clamp(dot(n, normalize(u.moon_pos.xyz)), -1.0, 1.0));
-        const float r = max(0.02, px * 6.0);
-        color = mix(color, float3(1.0, 0.85, 0.2), 1.0 - smoothstep(r - px, r, sun_d));
-        color = mix(color, float3(0.85, 0.9, 1.0), 1.0 - smoothstep(r - px, r, moon_d));
     }
 
     // --- focus reticle at the centre of the view (the orbit pivot)
@@ -496,6 +487,117 @@ fragment float4 overlay_fs(OverlayOut in [[stage_in]], texture2d<float> tex [[te
 {
     constexpr sampler s(filter::nearest);
     return tex.sample(s, in.uv); // premultiplied alpha
+}
+
+// ------------------------------------------------------------ annotations
+// Instanced screen-space quads. Colors arrive as sRGB with straight alpha;
+// the target is an sRGB format, so convert to linear and premultiply.
+
+float3 srgb_to_linear(float3 c) { return pow(c, float3(2.2)); }
+
+float2 px_to_ndc(float2 px, float2 viewport)
+{
+    return float2(px.x / viewport.x * 2.0 - 1.0, 1.0 - px.y / viewport.y * 2.0);
+}
+
+struct MarkerQuad {
+    float4 geometry; // centre xy px, radius px, angle
+    float4 color;
+    float4 style;    // x = shape (1 ring, 2 dashed, 3 dot, 4 arrow), y = line width px
+};
+
+struct MarkerOut {
+    float4 position [[position]];
+    float2 local;    // pixels from the centre
+    float4 geometry [[flat]];
+    float4 color [[flat]];
+    float4 style [[flat]];
+};
+
+vertex MarkerOut marker_vs(uint vid [[vertex_id]], uint iid [[instance_id]],
+                           const device MarkerQuad* quads [[buffer(0)]], constant float2& viewport [[buffer(1)]])
+{
+    const MarkerQuad q = quads[iid];
+    const float extent = q.geometry.z + q.style.y + 4.0;
+    const float2 corner = float2(vid & 1, vid >> 1) * 2.0 - 1.0;
+    MarkerOut out;
+    out.local = corner * extent;
+    out.position = float4(px_to_ndc(q.geometry.xy + out.local, viewport), 0.0, 1.0);
+    out.geometry = q.geometry;
+    out.color = q.color;
+    out.style = q.style;
+    return out;
+}
+
+fragment float4 marker_fs(MarkerOut in [[stage_in]])
+{
+    const float r = in.geometry.z;
+    const float w = in.style.y;
+    const int shape = int(in.style.x + 0.5);
+    const float2 p = in.local;
+    float d;
+    if (shape == 4) {
+        // Triangle pointing along the angle: tip at +r, base at -0.6 r.
+        const float ca = cos(in.geometry.w);
+        const float sa = sin(in.geometry.w);
+        const float2 q = float2(ca * p.x + sa * p.y, -sa * p.x + ca * p.y);
+        const float2 tip = float2(r, 0.0);
+        const float2 b0 = float2(-0.6 * r, 0.75 * r);
+        const float2 b1 = float2(-0.6 * r, -0.75 * r);
+        const float2 n0 = normalize(float2(b0.y - tip.y, tip.x - b0.x));
+        const float2 n1 = normalize(float2(tip.y - b1.y, b1.x - tip.x));
+        d = max(max(dot(q - tip, n0), dot(q - tip, n1)), -0.6 * r - q.x);
+    } else if (shape == 3) {
+        d = length(p) - r;
+    } else {
+        d = abs(length(p) - r) - 0.5 * w;
+        if (shape == 2 && fract(atan2(p.y, p.x) / (2.0 * kPi) * 20.0) > 0.55)
+            d = max(d, 1.0);
+    }
+    const float coverage = 1.0 - smoothstep(-0.5, 0.5, d);
+    const float halo = 1.0 - smoothstep(-0.5, 0.5, d - 1.5 * max(w * 0.5, 1.0));
+    const float a = in.color.a;
+    return float4(srgb_to_linear(in.color.rgb) * coverage * a, max(coverage, halo * 0.55) * a);
+}
+
+struct GlyphQuad {
+    float4 rect;  // top-left xy px, size px
+    float4 uv;    // u0 v0 u1 v1
+    float4 color;
+};
+
+struct GlyphOut {
+    float4 position [[position]];
+    float2 uv;
+    float4 color [[flat]];
+};
+
+vertex GlyphOut glyph_vs(uint vid [[vertex_id]], uint iid [[instance_id]],
+                         const device GlyphQuad* quads [[buffer(0)]], constant float2& viewport [[buffer(1)]])
+{
+    const GlyphQuad q = quads[iid];
+    const float2 corner = float2(vid & 1, vid >> 1);
+    GlyphOut out;
+    out.position = float4(px_to_ndc(q.rect.xy + corner * q.rect.zw, viewport), 0.0, 1.0);
+    out.uv = mix(q.uv.xy, q.uv.zw, corner);
+    out.color = q.color;
+    return out;
+}
+
+fragment float4 glyph_fs(GlyphOut in [[stage_in]], texture2d<float> atlas [[texture(0)]])
+{
+    constexpr sampler s(filter::linear, address::clamp_to_zero);
+    const float2 texel = 1.0 / float2(atlas.get_width(), atlas.get_height());
+    const float coverage = atlas.sample(s, in.uv).r;
+    // Dark halo: the coverage dilated by ~2 px, so text reads on any ground.
+    float halo = coverage;
+    for (int i = 0; i < 8; ++i) {
+        const float angle = float(i) * (kPi / 4.0);
+        halo = max(halo, atlas.sample(s, in.uv + float2(cos(angle), sin(angle)) * 2.0 * texel).r);
+        halo = max(halo, atlas.sample(s, in.uv + float2(cos(angle), sin(angle)) * 1.0 * texel).r);
+    }
+    const float a = in.color.a;
+    return float4(srgb_to_linear(in.color.rgb) * coverage * a, max(coverage, halo * 0.75) * a);
 }
 )MSL";
 }

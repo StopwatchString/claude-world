@@ -1,3 +1,4 @@
+#include "app/annotations.h"
 #include "app/surface_camera.h"
 #include "app/window.h"
 #include "astro/spk.h"
@@ -6,6 +7,7 @@
 #include "geo/geo.h"
 #include "input/controller_input.h"
 #include "render/renderer.h"
+#include "ui/glyph_atlas.h"
 #include "ui/text_panel.h"
 
 #include "Foundation/Foundation.hpp"
@@ -39,6 +41,7 @@ constexpr double kZoomPerSecond = 1.6;      ///< log-scale rate at full trigger
 constexpr double kTickGroundFraction = 0.02; ///< one pad detent ~ 2% of the range
 constexpr double kKmPerDegree = 111.195;
 constexpr double kPanelRefreshSeconds = 0.1;
+constexpr float kPanelMarginPoints = 12.0f; ///< matches the renderer's overlay margin
 constexpr std::string_view kEphemerisPath = "assets/de440s.bsp";
 
 /// @brief Time per left-trackpad detent, selected with the D-pad.
@@ -63,6 +66,8 @@ struct Options {
     std::optional<app::SurfaceCamera> camera;
     render::GridMode grid;
     bool help;
+    bool labels;
+    bool sky_markers;
 };
 
 /// @brief Parses "YYYY-MM-DDTHH:MM:SSZ" as UTC.
@@ -78,7 +83,7 @@ std::optional<std::chrono::system_clock::time_point> parse_utc(const std::string
 }
 
 /// @brief Parses: [--capture out.png] [--utc ISO] [--view lat lon range_km heading tilt]
-///        [--grid off|degrees|dms] [--no-help].
+///        [--grid off|degrees|dms] [--no-help] [--no-labels] [--no-markers].
 std::optional<Options> parse_options(const int argc, const char* const argv[])
 {
     Options options{.capture_path = std::nullopt,
@@ -86,7 +91,9 @@ std::optional<Options> parse_options(const int argc, const char* const argv[])
                     .utc = std::nullopt,
                     .camera = std::nullopt,
                     .grid = render::GridMode::Off,
-                    .help = true};
+                    .help = true,
+                    .labels = true,
+                    .sky_markers = true};
     for (int32_t i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--capture" && i + 1 < argc) {
@@ -104,7 +111,7 @@ std::optional<Options> parse_options(const int argc, const char* const argv[])
             };
             i += 5;
         } else if (arg == "--grid" && i + 1 < argc) {
-            const std::optional<render::GridMode> mode = render::string_to_enum(argv[++i]);
+            const std::optional<render::GridMode> mode = render::string_to_enum<render::GridMode>(argv[++i]);
             if (!mode)
                 return std::nullopt;
             options.grid = *mode;
@@ -112,6 +119,10 @@ std::optional<Options> parse_options(const int argc, const char* const argv[])
             options.bench = true;
         } else if (arg == "--no-help") {
             options.help = false;
+        } else if (arg == "--no-labels") {
+            options.labels = false;
+        } else if (arg == "--no-markers") {
+            options.sky_markers = false;
         } else {
             return std::nullopt;
         }
@@ -219,6 +230,8 @@ struct PanelState {
     geo::LatLon subsolar;
     geo::LatLon sublunar;
     bool help;
+    bool labels;
+    bool sky_markers;
 };
 
 /// @brief Builds the on-screen panel text.
@@ -248,7 +261,10 @@ std::vector<ui::PanelLine> panel_lines(const PanelState& s)
     lines.emplace_back(ui::PanelLine{std::format("Steps   pad tick {} (≈{})   time {}", geo::format_step(tick),
                                                  format_km(tick * kKmPerDegree), s.time_step),
                                      text, false});
-    lines.emplace_back(ui::PanelLine{std::format("Grid    {}   sensitivity {} ticks/pad", grid, s.ticks_across_pad),
+    lines.emplace_back(ui::PanelLine{std::format("Grid    {}   labels {}", grid, s.labels ? "on" : "off"), text,
+                                     false});
+    lines.emplace_back(ui::PanelLine{std::format("Sky     Sun/Moon highlights {}   pad {} ticks", 
+                                                 s.sky_markers ? "on" : "off", s.ticks_across_pad),
                                      text, false});
     lines.emplace_back(ui::PanelLine{std::format("Sun ☉   {}  {}", geo::format_dms(s.subsolar.lat_deg, true),
                                                  geo::format_dms(s.subsolar.lon_deg, false)),
@@ -272,10 +288,32 @@ std::vector<ui::PanelLine> panel_lines(const PanelState& s)
     lines.emplace_back(ui::PanelLine{"D-pad ↑↓          pad sensitivity", text, false});
     lines.emplace_back(ui::PanelLine{"Y   grid  off → degrees → + minutes + seconds", text, false});
     lines.emplace_back(ui::PanelLine{"X   north up, look straight down", text, false});
+    lines.emplace_back(ui::PanelLine{"LB  Sun/Moon highlights   RB  grid labels", text, false});
     lines.emplace_back(ui::PanelLine{"A   reset view      B   back to live time", text, false});
     lines.emplace_back(ui::PanelLine{"≡   hide this help  Esc quit", text, false});
     lines.emplace_back(ui::PanelLine{"Grid colors: degrees white, minutes cyan, seconds pink, 0° gold", dim, false});
     return lines;
+}
+
+/// @brief What to annotate, keeping labels clear of the panel.
+app::AnnotationSettings annotation_settings(const app::SurfaceCamera& camera, const PanelState& panel,
+                                            const render::RgbaImage& panel_image, const app::Viewport& viewport)
+{
+    const float margin = kPanelMarginPoints * viewport.scale;
+    std::vector<app::ScreenRect> reserved;
+    reserved.reserve(1);
+    reserved.emplace_back(app::ScreenRect{
+        .x0 = 0.0f,
+        .y0 = 0.0f,
+        .x1 = margin + static_cast<float>(panel_image.width),
+        .y1 = margin + static_cast<float>(panel_image.height),
+    });
+    return app::AnnotationSettings{
+        .grid_labels = panel.labels,
+        .sky_markers = panel.sky_markers,
+        .focus = camera.focus,
+        .reserved = std::move(reserved),
+    };
 }
 
 } // namespace
@@ -287,7 +325,8 @@ int main(const int argc, const char* const argv[])
     const std::optional<Options> options = parse_options(argc, argv);
     if (!options) {
         std::cerr << "usage: world-renderer [--capture out.png] [--utc YYYY-MM-DDTHH:MM:SSZ] "
-                     "[--view lat lon range_km heading_deg tilt_deg] [--grid off|degrees|dms] [--no-help]\n";
+                     "[--view lat lon range_km heading_deg tilt_deg] [--grid off|degrees|dms] [--no-help] "
+                     "[--no-labels] [--no-markers]\n";
         return 2;
     }
 
@@ -331,6 +370,8 @@ int main(const int argc, const char* const argv[])
         .subsolar = subsolar,
         .sublunar = geo::from_vector(sky->moon_km),
         .help = options->help,
+        .labels = options->labels,
+        .sky_markers = options->sky_markers,
     };
 
     if (options->bench) {
@@ -341,9 +382,16 @@ int main(const int argc, const char* const argv[])
 
     if (options->capture_path) {
         const float scale = 2.0f;
-        renderer->set_overlay(ui::render_panel(panel_lines(panel), scale));
-        const bool ok = renderer->capture_png(make_frame_params(initial, *sky, options->grid), 2560, 1600, scale,
-                                              *options->capture_path);
+        const app::Viewport viewport{.width = 2560, .height = 1600, .scale = scale};
+        const render::RgbaImage panel_image = ui::render_panel(panel_lines(panel), scale);
+        const ui::GlyphAtlas atlas = ui::build_glyph_atlas(scale);
+        renderer->set_overlay(panel_image);
+        renderer->set_glyph_atlas(atlas.image);
+        const render::FrameParams frame = make_frame_params(initial, *sky, options->grid);
+        const render::Annotations notes = app::build_annotations(
+            frame, viewport, annotation_settings(initial, panel, panel_image, viewport), atlas);
+        const bool ok =
+            renderer->capture_png(frame, notes, viewport.width, viewport.height, scale, *options->capture_path);
         std::cout << std::format("capture {}: {}\n", *options->capture_path, ok ? "written" : "FAILED");
         return ok ? 0 : 1;
     }
@@ -357,6 +405,10 @@ int main(const int argc, const char* const argv[])
     app::SurfaceCamera camera = initial;
     render::GridMode grid = options->grid;
     bool help = options->help;
+    bool labels = options->labels;
+    bool sky_markers = options->sky_markers;
+    ui::GlyphAtlas atlas{};
+    render::RgbaImage panel_image{};
     // Displayed time = wall clock + offset. --utc and the left trackpad move
     // the offset; B (live) zeroes it. The clock always keeps running.
     std::chrono::system_clock::duration clock_offset = start_utc - std::chrono::system_clock::now();
@@ -384,6 +436,10 @@ int main(const int argc, const char* const argv[])
             grid = next_grid(grid);
         if (in.toggle_help)
             help = !help;
+        if (in.toggle_grid_labels)
+            labels = !labels;
+        if (in.toggle_sky_markers)
+            sky_markers = !sky_markers;
 
         // Camera. Grab semantics: pushing right/up moves the ground right/up,
         // so the focus moves left/down.
@@ -434,11 +490,22 @@ int main(const int argc, const char* const argv[])
                 .subsolar = geo::from_vector(sky->sun_km),
                 .sublunar = geo::from_vector(sky->moon_km),
                 .help = help,
+                .labels = labels,
+                .sky_markers = sky_markers,
             };
-            renderer->set_overlay(ui::render_panel(panel_lines(panel), scale));
+            panel_image = ui::render_panel(panel_lines(panel), scale);
+            renderer->set_overlay(panel_image);
+        }
+        if (atlas.scale != scale) {
+            atlas = ui::build_glyph_atlas(scale);
+            renderer->set_glyph_atlas(atlas.image);
         }
 
-        renderer->draw_frame(make_frame_params(camera, *sky, grid), size.width, size.height, scale);
+        const app::Viewport viewport{.width = size.width, .height = size.height, .scale = scale};
+        const render::FrameParams frame = make_frame_params(camera, *sky, grid);
+        const render::Annotations notes =
+            app::build_annotations(frame, viewport, annotation_settings(camera, panel, panel_image, viewport), atlas);
+        renderer->draw_frame(frame, notes, size.width, size.height, scale);
     }
     return 0;
 }

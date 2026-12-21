@@ -130,6 +130,9 @@ Renderer& Renderer::operator=(Renderer&& other) noexcept
         m_layer = std::move(other.m_layer);
         m_scene_pipeline = std::move(other.m_scene_pipeline);
         m_overlay_pipeline = std::move(other.m_overlay_pipeline);
+        m_marker_pipeline = std::move(other.m_marker_pipeline);
+        m_glyph_pipeline = std::move(other.m_glyph_pipeline);
+        m_glyph_atlas = std::move(other.m_glyph_atlas);
         m_sampler = std::move(other.m_sampler);
         m_transmittance = std::move(other.m_transmittance);
         m_multiscatter = std::move(other.m_multiscatter);
@@ -166,7 +169,10 @@ std::optional<Renderer> Renderer::create(const RendererAssets& assets)
 
     r.m_scene_pipeline = make_pipeline(r.m_device.get(), library.get(), "fullscreen_vs", "scene_fs", false);
     r.m_overlay_pipeline = make_pipeline(r.m_device.get(), library.get(), "overlay_vs", "overlay_fs", true);
-    if (!r.m_scene_pipeline || !r.m_overlay_pipeline || !r.build_luts(library.get()))
+    r.m_marker_pipeline = make_pipeline(r.m_device.get(), library.get(), "marker_vs", "marker_fs", true);
+    r.m_glyph_pipeline = make_pipeline(r.m_device.get(), library.get(), "glyph_vs", "glyph_fs", true);
+    if (!r.m_scene_pipeline || !r.m_overlay_pipeline || !r.m_marker_pipeline || !r.m_glyph_pipeline ||
+        !r.build_luts(library.get()))
         return std::nullopt;
 
     NS::SharedPtr<MTL::SamplerDescriptor> sampler = NS::TransferPtr(MTL::SamplerDescriptor::alloc()->init());
@@ -229,6 +235,21 @@ bool Renderer::set_day_texture(const std::string& path)
     return true;
 }
 
+void Renderer::set_glyph_atlas(const AlphaImage& atlas)
+{
+    if (atlas.width == 0 || atlas.height == 0) {
+        m_glyph_atlas = {};
+        return;
+    }
+    MTL::TextureDescriptor* desc =
+        MTL::TextureDescriptor::texture2DDescriptor(MTL::PixelFormatR8Unorm, atlas.width, atlas.height, false);
+    desc->setUsage(MTL::TextureUsageShaderRead);
+    desc->setStorageMode(MTL::StorageModeShared);
+    m_glyph_atlas = NS::TransferPtr(m_device->newTexture(desc));
+    m_glyph_atlas->replaceRegion(MTL::Region::Make2D(0, 0, atlas.width, atlas.height), 0, atlas.pixels.data(),
+                                 atlas.width);
+}
+
 void Renderer::set_overlay(const RgbaImage& image)
 {
     if (image.width == 0 || image.height == 0) {
@@ -251,8 +272,8 @@ CA::MetalLayer* Renderer::layer() const
     return m_layer.get();
 }
 
-void Renderer::draw_frame(const FrameParams& params, const uint32_t width, const uint32_t height,
-                          const float ui_scale)
+void Renderer::draw_frame(const FrameParams& params, const Annotations& annotations, const uint32_t width,
+                          const uint32_t height, const float ui_scale)
 {
     if (width == 0 || height == 0)
         return;
@@ -261,13 +282,13 @@ void Renderer::draw_frame(const FrameParams& params, const uint32_t width, const
     if (drawable == nullptr)
         return;
     MTL::CommandBuffer* cmd = m_queue->commandBuffer();
-    encode(cmd, drawable->texture(), params, width, height, ui_scale);
+    encode(cmd, drawable->texture(), params, annotations, width, height, ui_scale);
     cmd->presentDrawable(drawable);
     cmd->commit();
 }
 
-bool Renderer::capture_png(const FrameParams& params, const uint32_t width, const uint32_t height,
-                           const float ui_scale, const std::string& path)
+bool Renderer::capture_png(const FrameParams& params, const Annotations& annotations, const uint32_t width,
+                           const uint32_t height, const float ui_scale, const std::string& path)
 {
     MTL::TextureDescriptor* desc = MTL::TextureDescriptor::texture2DDescriptor(kColorFormat, width, height, false);
     desc->setUsage(MTL::TextureUsageRenderTarget);
@@ -276,7 +297,7 @@ bool Renderer::capture_png(const FrameParams& params, const uint32_t width, cons
     if (!target)
         return false;
     MTL::CommandBuffer* cmd = m_queue->commandBuffer();
-    encode(cmd, target.get(), params, width, height, ui_scale);
+    encode(cmd, target.get(), params, annotations, width, height, ui_scale);
     cmd->commit();
     cmd->waitUntilCompleted();
 
@@ -296,7 +317,7 @@ double Renderer::benchmark(const FrameParams& params, const uint32_t width, cons
     double total_ms = 0.0;
     for (uint32_t i = 0; i < frames; ++i) {
         MTL::CommandBuffer* cmd = m_queue->commandBuffer();
-        encode(cmd, target.get(), params, width, height, 2.0f);
+        encode(cmd, target.get(), params, Annotations{}, width, height, 2.0f);
         cmd->commit();
         cmd->waitUntilCompleted();
         total_ms += (cmd->GPUEndTime() - cmd->GPUStartTime()) * 1000.0;
@@ -305,7 +326,8 @@ double Renderer::benchmark(const FrameParams& params, const uint32_t width, cons
 }
 
 void Renderer::encode(MTL::CommandBuffer* cmd, MTL::Texture* color_target, const FrameParams& params,
-                      const uint32_t width, const uint32_t height, const float ui_scale)
+                      const Annotations& annotations, const uint32_t width, const uint32_t height,
+                      const float ui_scale)
 {
     const simd_double3 forward = simd_normalize(params.camera_forward);
     const simd_double3 right = simd_normalize(simd_cross(forward, params.camera_up));
@@ -349,6 +371,31 @@ void Renderer::encode(MTL::CommandBuffer* cmd, MTL::Texture* color_target, const
     enc->setFragmentTexture(m_night.get(), 3);
     enc->setFragmentSamplerState(m_sampler.get(), 0);
     enc->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0), NS::UInteger(3));
+
+    // Annotations: per-instance data in a fresh shared buffer each frame
+    // (a few KB), drawn as instanced quads.
+    const simd_float2 viewport = simd_make_float2(static_cast<float>(width), static_cast<float>(height));
+    if (!annotations.markers.empty()) {
+        NS::SharedPtr<MTL::Buffer> buffer = NS::TransferPtr(
+            m_device->newBuffer(annotations.markers.data(), annotations.markers.size() * sizeof(MarkerQuad),
+                                MTL::ResourceStorageModeShared));
+        enc->setRenderPipelineState(m_marker_pipeline.get());
+        enc->setVertexBuffer(buffer.get(), 0, 0);
+        enc->setVertexBytes(&viewport, sizeof(viewport), 1);
+        enc->drawPrimitives(MTL::PrimitiveTypeTriangleStrip, NS::UInteger(0), NS::UInteger(4),
+                            NS::UInteger(annotations.markers.size()));
+    }
+    if (!annotations.glyphs.empty() && m_glyph_atlas) {
+        NS::SharedPtr<MTL::Buffer> buffer = NS::TransferPtr(
+            m_device->newBuffer(annotations.glyphs.data(), annotations.glyphs.size() * sizeof(GlyphQuad),
+                                MTL::ResourceStorageModeShared));
+        enc->setRenderPipelineState(m_glyph_pipeline.get());
+        enc->setVertexBuffer(buffer.get(), 0, 0);
+        enc->setVertexBytes(&viewport, sizeof(viewport), 1);
+        enc->setFragmentTexture(m_glyph_atlas.get(), 0);
+        enc->drawPrimitives(MTL::PrimitiveTypeTriangleStrip, NS::UInteger(0), NS::UInteger(4),
+                            NS::UInteger(annotations.glyphs.size()));
+    }
 
     if (m_overlay) {
         const float margin = kOverlayMarginPoints * ui_scale;

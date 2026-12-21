@@ -80,6 +80,13 @@ void test_dms()
     expect_g("dms north", geo::format_dms(40.446195, true) == "40°26′46.3″N");
     expect_g("dms west", geo::format_dms(-79.948862, false) == "79°56′55.9″W");
     expect_g("dms carry", geo::format_dms(10.99999999, true) == "11°00′00.0″N");
+    expect_g("grid deg", geo::format_grid_value(40.0, true, 5.0) == "40°N");
+    expect_g("grid zero", geo::format_grid_value(0.0, false, 10.0) == "0°");
+    expect_g("grid 180", geo::format_grid_value(180.0, false, 30.0) == "180°");
+    expect_g("grid min", geo::format_grid_value(-112.5, false, 10.0 / 60.0) == "112°30′W");
+    expect_g("grid sec", geo::format_grid_value(36.0 + 6.0 / 60.0 + 30.0 / 3600.0, true, 10.0 / 3600.0) ==
+                             "36°06′30″N");
+    expect_g("grid tenth", geo::format_grid_value(-(1.0 / 3600.0) * 0.5, true, 0.1 / 3600.0) == "0°00′00.5″S");
     expect_g("step degrees", geo::format_step(5.0) == "5°");
     expect_g("step minutes", geo::format_step(10.0 / 60.0) == "10′");
     expect_g("step seconds", geo::format_step(0.5 / 3600.0) == "0.5″");

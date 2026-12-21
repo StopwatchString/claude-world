@@ -50,16 +50,6 @@ constexpr std::string_view enum_to_string(const GridMode mode)
     return "size";
 }
 
-/// @brief Parses a grid mode name from enum_to_string().
-constexpr std::optional<GridMode> string_to_enum(const std::string_view s)
-{
-    for (int8_t i = static_cast<int8_t>(GridMode::Off); i < static_cast<int8_t>(GridMode::Size); ++i) {
-        if (enum_to_string(static_cast<GridMode>(i)) == s)
-            return static_cast<GridMode>(i);
-    }
-    return std::nullopt;
-}
-
 /// @brief What the app wants drawn this frame, in the Earth-fixed world
 ///        frame of geo.h with distances in km.
 struct FrameParams {
@@ -79,6 +69,69 @@ struct RgbaImage {
     uint32_t width;
     uint32_t height;
     std::vector<uint8_t> pixels;
+};
+
+/// @brief A CPU-side 8-bit coverage image, top row first.
+struct AlphaImage {
+    uint32_t width;
+    uint32_t height;
+    std::vector<uint8_t> pixels;
+};
+
+/// @brief One glyph to draw from the glyph atlas. Layout matches the shader.
+struct GlyphQuad {
+    simd_float4 rect;  ///< x, y (top-left, pixels from the screen's top-left), width, height
+    simd_float4 uv;    ///< u0, v0, u1, v1 in the atlas
+    simd_float4 color; ///< sRGB, straight alpha
+};
+
+/// @brief Shapes the marker pass can draw.
+enum class MarkerShape : int8_t {
+    Unset = 0,
+    Ring,   ///< circle outline of radius `radius`
+    Dashed, ///< dashed circle outline (e.g. a body hidden behind the Earth)
+    Dot,    ///< filled circle
+    Arrow,  ///< filled triangle pointing along `angle`
+    Size,
+};
+
+/// @brief Lowercase name of a marker shape.
+constexpr std::string_view enum_to_string(const MarkerShape shape)
+{
+    switch (shape) {
+    case MarkerShape::Unset: return "unset";
+    case MarkerShape::Ring: return "ring";
+    case MarkerShape::Dashed: return "dashed";
+    case MarkerShape::Dot: return "dot";
+    case MarkerShape::Arrow: return "arrow";
+    case MarkerShape::Size: break;
+    }
+    return "size";
+}
+
+/// @brief Parses a name from enum_to_string() for any enum in this
+///        namespace that follows the Unset..Size convention.
+template <typename E>
+constexpr std::optional<E> string_to_enum(const std::string_view s)
+{
+    for (int8_t i = 1; i < static_cast<int8_t>(E::Size); ++i) {
+        if (enum_to_string(static_cast<E>(i)) == s)
+            return static_cast<E>(i);
+    }
+    return std::nullopt;
+}
+
+/// @brief One marker shape. Layout matches the shader.
+struct MarkerQuad {
+    simd_float4 geometry; ///< centre x, y (pixels), radius (pixels), angle (rad, screen-space, y down)
+    simd_float4 color;    ///< sRGB, straight alpha
+    simd_float4 style;    ///< x = MarkerShape, y = line width (pixels)
+};
+
+/// @brief Screen-space annotations drawn over the scene each frame.
+struct Annotations {
+    std::vector<MarkerQuad> markers;
+    std::vector<GlyphQuad> glyphs;
 };
 
 /// @brief Image files the renderer needs.
@@ -107,6 +160,9 @@ public:
     /// @return false (keeping the old texture) if the file cannot be loaded.
     [[nodiscard]] bool set_day_texture(const std::string& path);
 
+    /// @brief Replaces the glyph atlas used by annotation text.
+    void set_glyph_atlas(const AlphaImage& atlas);
+
     /// @brief Replaces the overlay panel image (drawn at the top-left).
     void set_overlay(const RgbaImage& image);
 
@@ -116,12 +172,13 @@ public:
     /// @brief Draws one frame at the given drawable size (pixels). Waits for
     ///        the next drawable, so it paces to the display.
     /// @param ui_scale Backing scale factor (pixels per point).
-    void draw_frame(const FrameParams& params, uint32_t width, uint32_t height, float ui_scale);
+    void draw_frame(const FrameParams& params, const Annotations& annotations, uint32_t width, uint32_t height,
+                    float ui_scale);
 
     /// @brief Renders one frame offscreen and writes it as a PNG.
     /// @return true if the file was written.
-    [[nodiscard]] bool capture_png(const FrameParams& params, uint32_t width, uint32_t height, float ui_scale,
-                                   const std::string& path);
+    [[nodiscard]] bool capture_png(const FrameParams& params, const Annotations& annotations, uint32_t width,
+                                   uint32_t height, float ui_scale, const std::string& path);
 
     /// @brief Renders `frames` offscreen frames and returns the average GPU
     ///        time per frame in milliseconds.
@@ -133,15 +190,19 @@ private:
     /// @brief Builds the transmittance and multiple-scattering LUTs.
     [[nodiscard]] bool build_luts(MTL::Library* library);
 
-    /// @brief Encodes the scene and overlay into `cmd`, targeting `color`.
-    void encode(MTL::CommandBuffer* cmd, MTL::Texture* color, const FrameParams& params, uint32_t width,
-                uint32_t height, float ui_scale);
+    /// @brief Encodes the scene, annotations and overlay into `cmd`,
+    ///        targeting `color`.
+    void encode(MTL::CommandBuffer* cmd, MTL::Texture* color, const FrameParams& params,
+                const Annotations& annotations, uint32_t width, uint32_t height, float ui_scale);
 
     NS::SharedPtr<MTL::Device> m_device;
     NS::SharedPtr<MTL::CommandQueue> m_queue;
     NS::SharedPtr<CA::MetalLayer> m_layer;
     NS::SharedPtr<MTL::RenderPipelineState> m_scene_pipeline;
     NS::SharedPtr<MTL::RenderPipelineState> m_overlay_pipeline;
+    NS::SharedPtr<MTL::RenderPipelineState> m_marker_pipeline;
+    NS::SharedPtr<MTL::RenderPipelineState> m_glyph_pipeline;
+    NS::SharedPtr<MTL::Texture> m_glyph_atlas;
     NS::SharedPtr<MTL::SamplerState> m_sampler;
     NS::SharedPtr<MTL::Texture> m_transmittance;
     NS::SharedPtr<MTL::Texture> m_multiscatter;

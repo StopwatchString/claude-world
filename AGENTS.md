@@ -21,7 +21,7 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
   astro, and DE440s vs JPL Horizons reference values; skipped without assets).
 - `build/world-renderer [--capture out.png] [--bench] [--utc
   2026-12-21T17:00:00Z] [--view lat lon range_km heading_deg tilt_deg]
-  [--grid off|degrees|dms] [--no-help]`. `--capture` renders one 2560x1600
+  [--grid off|degrees|dms] [--no-help] [--no-labels] [--no-markers]`. `--capture` renders one 2560x1600
   frame offscreen to a PNG; use it to check visual changes. `--bench` prints
   the average GPU time per frame for that view. `screencapture -x` of the live
   window also works (Ghostty has Screen Recording permission).
@@ -67,6 +67,13 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
   into equal west-to-east slices (`texture_loader.cpp`).
 - Overlay panel: CoreText-rendered RGBA image (`src/ui/text_panel.cpp`),
   rebuilt 10×/s, drawn as a premultiplied quad in the top-left.
+- Annotations (`src/app/annotations.cpp`), rebuilt every frame on the CPU:
+  grid labels on the lines crossing the focus (step = finest grid level with
+  ≥ 56 pt between labels), Sun/Moon highlight rings (dashed when behind the
+  Earth) or edge arrows when off screen, with elevation above the camera's
+  horizontal, and "overhead" points on the ground. Text uses a Menlo glyph
+  atlas (`src/ui/glyph_atlas.cpp`); markers are SDF quads. Labels never
+  overlap each other, the panel or the reticle.
 - sRGB drawable (shader outputs are linear).
 - Code style: the user's C++ style guide (`cpp-style-guide` skill).
 
@@ -79,9 +86,10 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
 - Left stick: x heading, y tilt (orbit around the focus).
 - Triggers: zoom (right in, left out).
 - Y: grid off → degrees → degrees + arc-minutes (cyan) + arc-seconds (pink);
-  levels fade in by on-screen spacing. Equator/prime meridian gold; sub-solar
-  (yellow) and sub-lunar (white) markers.
+  levels fade in by on-screen spacing. Equator/prime meridian gold.
 - X: north up, look straight down. Menu: show/hide the controls list.
+- Left bumper: Sun/Moon highlights. Right bumper: grid labels (shown while
+  the grid is on).
 - Left trackpad left/right: time, one step per detent (haptic tick on the
   left pad). D-pad left/right: step size (1 min .. 30 days, default 10 min).
   B: back to live time. Crossing a month swaps in that month's Blue Marble.

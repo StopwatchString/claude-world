@@ -26,6 +26,8 @@ struct FrameInput {
     bool cycle_grid;     ///< Y: grid off / degrees / degrees + minutes + seconds
     bool level_view;     ///< X: heading north, look straight down
     bool toggle_help;    ///< Menu: show/hide the controls legend
+    bool toggle_sky_markers; ///< left bumper: Sun/Moon highlights
+    bool toggle_grid_labels; ///< right bumper: lat/long labels
 };
 
 /// @brief Detent tracking state for one trackpad.
@@ -43,7 +45,8 @@ struct PadDetents {
 /// Right stick and right trackpad: pan the focus. Left stick: heading/tilt.
 /// Left trackpad left/right: time. Triggers: zoom. D-pad up/down: ticks
 /// across the pad (sensitivity); D-pad left/right: time step size.
-/// A: reset camera; B: live time; X: level view; Y: grid; Menu: help.
+/// A: reset camera; B: live time; X: level view; Y: grid; Menu: help;
+/// left bumper: Sun/Moon highlights; right bumper: grid labels.
 /// If no controller is connected, it retries opening one every few seconds.
 class ControllerInput final {
 public:
