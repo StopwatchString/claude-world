@@ -4,6 +4,7 @@
 #include <ImageIO/ImageIO.h>
 
 #include <cassert>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <format>
@@ -75,6 +76,48 @@ NS::SharedPtr<MTL::Texture> load_texture(MTL::Device* device, MTL::CommandQueue*
 
     MTL::CommandBuffer* cmd = queue->commandBuffer();
     MTL::BlitCommandEncoder* blit = cmd->blitCommandEncoder();
+    blit->generateMipmaps(texture.get());
+    blit->endEncoding();
+    cmd->commit();
+    cmd->waitUntilCompleted();
+    return texture;
+}
+
+NS::SharedPtr<MTL::Texture> load_height_texture(MTL::Device* device, MTL::CommandQueue* queue,
+                                                const geo::ElevationMap& map)
+{
+    const uint32_t width = map.width();
+    const uint32_t height = map.height();
+    uint32_t slices = 1;
+    while (width / slices > kMaxTextureSize || width % slices != 0)
+        ++slices;
+    const uint32_t slice_width = width / slices;
+    const uint32_t levels = static_cast<uint32_t>(std::floor(std::log2(std::max(slice_width, height)))) + 1;
+    NS::SharedPtr<MTL::TextureDescriptor> desc = NS::TransferPtr(MTL::TextureDescriptor::alloc()->init());
+    desc->setTextureType(MTL::TextureType2DArray);
+    desc->setPixelFormat(MTL::PixelFormatR16Snorm);
+    desc->setWidth(slice_width);
+    desc->setHeight(height);
+    desc->setArrayLength(slices);
+    desc->setMipmapLevelCount(levels);
+    desc->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
+    desc->setStorageMode(MTL::StorageModePrivate);
+    NS::SharedPtr<MTL::Texture> texture = NS::TransferPtr(device->newTexture(desc.get()));
+    if (!texture) {
+        std::cerr << std::format("texture: cannot allocate {}x{} x{} height texture\n", slice_width, height, slices);
+        return {};
+    }
+    // Snorm 16 stores value / 32767, so the samples go up unchanged.
+    const size_t bytes = map.samples().size() * sizeof(int16_t);
+    NS::SharedPtr<MTL::Buffer> staging =
+        NS::TransferPtr(device->newBuffer(map.samples().data(), bytes, MTL::ResourceStorageModeShared));
+    MTL::CommandBuffer* cmd = queue->commandBuffer();
+    MTL::BlitCommandEncoder* blit = cmd->blitCommandEncoder();
+    for (uint32_t i = 0; i < slices; ++i) {
+        blit->copyFromBuffer(staging.get(), static_cast<NS::UInteger>(i) * slice_width * sizeof(int16_t),
+                             static_cast<NS::UInteger>(width) * sizeof(int16_t), 0,
+                             MTL::Size(slice_width, height, 1), texture.get(), i, 0, MTL::Origin(0, 0, 0));
+    }
     blit->generateMipmaps(texture.get());
     blit->endEncoding();
     cmd->commit();

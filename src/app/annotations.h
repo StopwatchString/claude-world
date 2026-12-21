@@ -1,6 +1,7 @@
 #ifndef WORLD_RENDERER_APP_ANNOTATIONS_H
 #define WORLD_RENDERER_APP_ANNOTATIONS_H
 
+#include "app/surface_camera.h"
 #include "geo/geo.h"
 #include "render/renderer.h"
 #include "ui/glyph_atlas.h"
@@ -32,6 +33,7 @@ struct AnnotationSettings {
     bool grid_labels;  ///< label the lat/long lines through the focus (needs a grid mode)
     bool sky_markers;  ///< Sun/Moon highlight rings, edge arrows and overhead points
     geo::LatLon focus; ///< where the grid labels cross
+    Terrain terrain;   ///< labels and ground markers sit on the ground
     std::vector<ScreenRect> reserved; ///< keep labels out of these (e.g. the panel)
 };
 

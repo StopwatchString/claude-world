@@ -4,6 +4,7 @@
 #include "astro/spk.h"
 #include "astro/sun_moon.h"
 #include "geo/dms.h"
+#include "geo/elevation.h"
 #include "geo/geo.h"
 #include "input/controller_input.h"
 #include "render/renderer.h"
@@ -43,6 +44,9 @@ constexpr double kKmPerDegree = 111.195;
 constexpr double kPanelRefreshSeconds = 0.1;
 constexpr float kPanelMarginPoints = 12.0f; ///< matches the renderer's overlay margin
 constexpr std::string_view kEphemerisPath = "assets/de440s.bsp";
+constexpr std::string_view kElevationPath = "assets/etopo1_ice_g_i2.bin";
+/// @brief Terrain exaggeration cycle for the View button (0 = sea-level sphere).
+constexpr double kTerrainLevels[] = {1.0, 2.0, 5.0, 10.0, 0.0};
 
 /// @brief Time per left-trackpad detent, selected with the D-pad.
 struct TimeStep {
@@ -68,6 +72,7 @@ struct Options {
     bool help;
     bool labels;
     bool sky_markers;
+    double terrain; ///< exaggeration, 0 = off
 };
 
 /// @brief Parses "YYYY-MM-DDTHH:MM:SSZ" as UTC.
@@ -83,7 +88,8 @@ std::optional<std::chrono::system_clock::time_point> parse_utc(const std::string
 }
 
 /// @brief Parses: [--capture out.png] [--utc ISO] [--view lat lon range_km heading tilt]
-///        [--grid off|degrees|dms] [--no-help] [--no-labels] [--no-markers].
+///        [--grid off|degrees|dms] [--no-help] [--no-labels] [--no-markers]
+///        [--terrain exaggeration].
 std::optional<Options> parse_options(const int argc, const char* const argv[])
 {
     Options options{.capture_path = std::nullopt,
@@ -93,7 +99,8 @@ std::optional<Options> parse_options(const int argc, const char* const argv[])
                     .grid = render::GridMode::Off,
                     .help = true,
                     .labels = true,
-                    .sky_markers = true};
+                    .sky_markers = true,
+                    .terrain = 1.0};
     for (int32_t i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--capture" && i + 1 < argc) {
@@ -108,6 +115,7 @@ std::optional<Options> parse_options(const int argc, const char* const argv[])
                 .heading_deg = std::strtod(argv[i + 4], nullptr),
                 .tilt_deg = std::strtod(argv[i + 5], nullptr),
                 .range_km = std::strtod(argv[i + 3], nullptr),
+                .focus_ground_km = 0.0,
             };
             i += 5;
         } else if (arg == "--grid" && i + 1 < argc) {
@@ -123,6 +131,8 @@ std::optional<Options> parse_options(const int argc, const char* const argv[])
             options.labels = false;
         } else if (arg == "--no-markers") {
             options.sky_markers = false;
+        } else if (arg == "--terrain" && i + 1 < argc) {
+            options.terrain = std::max(std::strtod(argv[++i], nullptr), 0.0);
         } else {
             return std::nullopt;
         }
@@ -193,7 +203,7 @@ double tick_step_deg(const app::SurfaceCamera& camera)
 
 /// @brief Builds the frame description from the camera and the sky state.
 render::FrameParams make_frame_params(const app::SurfaceCamera& camera, const astro::SunMoon& sky,
-                                      const render::GridMode grid)
+                                      const render::GridMode grid, const app::Terrain& terrain)
 {
     const app::CameraPose p = app::pose(camera);
     const simd_double3 sun = simd_normalize(sky.sun_km);
@@ -214,6 +224,7 @@ render::FrameParams make_frame_params(const app::SurfaceCamera& camera, const as
         .sky_from_world = sky_from_world,
         .grid = grid,
         .exposure = kExposure,
+        .terrain_exaggeration = terrain.map != nullptr ? static_cast<float>(terrain.exaggeration) : 0.0f,
     };
 }
 
@@ -232,6 +243,9 @@ struct PanelState {
     bool help;
     bool labels;
     bool sky_markers;
+    double terrain;        ///< exaggeration, 0 = off
+    bool have_terrain;     ///< elevation data loaded
+    double clearance_km;   ///< camera height above the ground below it
 };
 
 /// @brief Builds the on-screen panel text.
@@ -240,7 +254,6 @@ std::vector<ui::PanelLine> panel_lines(const PanelState& s)
     const simd_float3 title = simd_make_float3(1.0f, 0.78f, 0.35f);
     const simd_float3 text = simd_make_float3(0.92f, 0.94f, 0.97f);
     const simd_float3 dim = simd_make_float3(0.62f, 0.66f, 0.72f);
-    const app::CameraPose pose = app::pose(s.camera);
     const std::string_view grid = s.grid == render::GridMode::DegreesMinutesSeconds ? "degrees + minutes + seconds"
                                                                                     : render::enum_to_string(s.grid);
     const double tick = tick_step_deg(s.camera);
@@ -252,8 +265,14 @@ std::vector<ui::PanelLine> panel_lines(const PanelState& s)
     lines.emplace_back(ui::PanelLine{std::format("Focus   {}  {}", geo::format_dms(s.camera.focus.lat_deg, true),
                                                  geo::format_dms(s.camera.focus.lon_deg, false)),
                                      text, false});
-    lines.emplace_back(ui::PanelLine{std::format("Range   {}   camera alt {}", format_km(s.camera.range_km),
-                                                 format_km(pose.altitude_km)),
+    lines.emplace_back(ui::PanelLine{std::format("Range   {}   camera {} above ground", format_km(s.camera.range_km),
+                                                 format_km(s.clearance_km)),
+                                     text, false});
+    const std::string relief = !s.have_terrain    ? std::string("no elevation data (scripts/fetch-assets.sh)")
+                               : s.terrain <= 0.0 ? std::string("off (sea-level sphere)")
+                                                  : std::format("{:g}x", s.terrain);
+    lines.emplace_back(ui::PanelLine{std::format("Terrain {}   ground {:.0f} m", relief,
+                                                 s.camera.focus_ground_km * 1000.0 / std::max(s.terrain, 1.0)),
                                      text, false});
     lines.emplace_back(ui::PanelLine{std::format("View    heading {:.0f}°  tilt {:.0f}°", s.camera.heading_deg,
                                                  s.camera.tilt_deg),
@@ -289,6 +308,7 @@ std::vector<ui::PanelLine> panel_lines(const PanelState& s)
     lines.emplace_back(ui::PanelLine{"Y   grid  off → degrees → + minutes + seconds", text, false});
     lines.emplace_back(ui::PanelLine{"X   north up, look straight down", text, false});
     lines.emplace_back(ui::PanelLine{"LB  Sun/Moon highlights   RB  grid labels", text, false});
+    lines.emplace_back(ui::PanelLine{"View  terrain relief 1x → 2x → 5x → 10x → off", text, false});
     lines.emplace_back(ui::PanelLine{"A   reset view      B   back to live time", text, false});
     lines.emplace_back(ui::PanelLine{"≡   hide this help  Esc quit", text, false});
     lines.emplace_back(ui::PanelLine{"Grid colors: degrees white, minutes cyan, seconds pink, 0° gold", dim, false});
@@ -296,8 +316,9 @@ std::vector<ui::PanelLine> panel_lines(const PanelState& s)
 }
 
 /// @brief What to annotate, keeping labels clear of the panel.
-app::AnnotationSettings annotation_settings(const app::SurfaceCamera& camera, const PanelState& panel,
-                                            const render::RgbaImage& panel_image, const app::Viewport& viewport)
+app::AnnotationSettings annotation_settings(const app::SurfaceCamera& camera, const app::Terrain& terrain,
+                                            const PanelState& panel, const render::RgbaImage& panel_image,
+                                            const app::Viewport& viewport)
 {
     const float margin = kPanelMarginPoints * viewport.scale;
     std::vector<app::ScreenRect> reserved;
@@ -312,6 +333,7 @@ app::AnnotationSettings annotation_settings(const app::SurfaceCamera& camera, co
         .grid_labels = panel.labels,
         .sky_markers = panel.sky_markers,
         .focus = camera.focus,
+        .terrain = terrain,
         .reserved = std::move(reserved),
     };
 }
@@ -326,7 +348,7 @@ int main(const int argc, const char* const argv[])
     if (!options) {
         std::cerr << "usage: world-renderer [--capture out.png] [--utc YYYY-MM-DDTHH:MM:SSZ] "
                      "[--view lat lon range_km heading_deg tilt_deg] [--grid off|degrees|dms] [--no-help] "
-                     "[--no-labels] [--no-markers]\n";
+                     "[--no-labels] [--no-markers] [--terrain 0|1|2|5|10]\n";
         return 2;
     }
 
@@ -348,6 +370,12 @@ int main(const int argc, const char* const argv[])
     if (!renderer)
         return 1;
 
+    // Ground heights are optional: without them the Earth is a sea-level sphere.
+    const std::optional<geo::ElevationMap> elevation = geo::ElevationMap::load_etopo1(std::string(kElevationPath));
+    if (elevation && !renderer->set_elevation(*elevation))
+        return 1;
+    app::Terrain terrain{.map = elevation ? &*elevation : nullptr, .exaggeration = options->terrain};
+
     // Start above the sub-solar longitude so the first view is in daylight.
     const geo::LatLon subsolar = geo::from_vector(sky->sun_km);
     const app::SurfaceCamera initial = app::constrain(options->camera.value_or(app::SurfaceCamera{
@@ -355,7 +383,8 @@ int main(const int argc, const char* const argv[])
         .heading_deg = 0.0,
         .tilt_deg = 0.0,
         .range_km = kDefaultRangeKm,
-    }));
+        .focus_ground_km = 0.0,
+    }), terrain);
 
     input::ControllerInput input;
     PanelState panel{
@@ -372,10 +401,13 @@ int main(const int argc, const char* const argv[])
         .help = options->help,
         .labels = options->labels,
         .sky_markers = options->sky_markers,
+        .terrain = options->terrain,
+        .have_terrain = elevation.has_value(),
+        .clearance_km = app::camera_clearance_km(initial, terrain),
     };
 
     if (options->bench) {
-        const double ms = renderer->benchmark(make_frame_params(initial, *sky, options->grid), 2560, 1600, 120);
+        const double ms = renderer->benchmark(make_frame_params(initial, *sky, options->grid, terrain), 2560, 1600, 120);
         std::cout << std::format("GPU time at 2560x1600: {:.2f} ms/frame\n", ms);
         return 0;
     }
@@ -387,9 +419,9 @@ int main(const int argc, const char* const argv[])
         const ui::GlyphAtlas atlas = ui::build_glyph_atlas(scale);
         renderer->set_overlay(panel_image);
         renderer->set_glyph_atlas(atlas.image);
-        const render::FrameParams frame = make_frame_params(initial, *sky, options->grid);
+        const render::FrameParams frame = make_frame_params(initial, *sky, options->grid, terrain);
         const render::Annotations notes = app::build_annotations(
-            frame, viewport, annotation_settings(initial, panel, panel_image, viewport), atlas);
+            frame, viewport, annotation_settings(initial, terrain, panel, panel_image, viewport), atlas);
         const bool ok =
             renderer->capture_png(frame, notes, viewport.width, viewport.height, scale, *options->capture_path);
         std::cout << std::format("capture {}: {}\n", *options->capture_path, ok ? "written" : "FAILED");
@@ -440,6 +472,14 @@ int main(const int argc, const char* const argv[])
             labels = !labels;
         if (in.toggle_sky_markers)
             sky_markers = !sky_markers;
+        if (in.cycle_terrain && elevation) {
+            const size_t count = std::size(kTerrainLevels);
+            size_t next = 0;
+            for (size_t i = 0; i < count; ++i)
+                if (kTerrainLevels[i] == terrain.exaggeration)
+                    next = (i + 1) % count;
+            terrain.exaggeration = kTerrainLevels[next];
+        }
 
         // Camera. Grab semantics: pushing right/up moves the ground right/up,
         // so the focus moves left/down.
@@ -455,7 +495,7 @@ int main(const int argc, const char* const argv[])
         camera.heading_deg -= in.left_stick.x * kHeadingDegPerSec * dt;
         camera.tilt_deg += in.left_stick.y * kTiltDegPerSec * dt;
         camera.range_km *= std::exp(-in.zoom * kZoomPerSecond * dt);
-        camera = app::constrain(camera);
+        camera = app::constrain(camera, terrain);
 
         const std::chrono::system_clock::time_point utc = std::chrono::system_clock::now() + clock_offset;
         if (std::optional<astro::SunMoon> current = astro::sun_moon(*ephemeris, utc))
@@ -492,6 +532,9 @@ int main(const int argc, const char* const argv[])
                 .help = help,
                 .labels = labels,
                 .sky_markers = sky_markers,
+                .terrain = terrain.exaggeration,
+                .have_terrain = elevation.has_value(),
+                .clearance_km = app::camera_clearance_km(camera, terrain),
             };
             panel_image = ui::render_panel(panel_lines(panel), scale);
             renderer->set_overlay(panel_image);
@@ -502,9 +545,9 @@ int main(const int argc, const char* const argv[])
         }
 
         const app::Viewport viewport{.width = size.width, .height = size.height, .scale = scale};
-        const render::FrameParams frame = make_frame_params(camera, *sky, grid);
+        const render::FrameParams frame = make_frame_params(camera, *sky, grid, terrain);
         const render::Annotations notes =
-            app::build_annotations(frame, viewport, annotation_settings(camera, panel, panel_image, viewport), atlas);
+            app::build_annotations(frame, viewport, annotation_settings(camera, terrain, panel, panel_image, viewport), atlas);
         renderer->draw_frame(frame, notes, size.width, size.height, scale);
     }
     return 0;

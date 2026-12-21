@@ -4,6 +4,8 @@
 #include "Foundation/Foundation.hpp"
 #include "Metal/Metal.hpp"
 
+#include "geo/elevation.h"
+
 #include <string>
 
 namespace render {
@@ -15,6 +17,14 @@ namespace render {
 /// @return An empty pointer (with a message on stderr) on failure.
 [[nodiscard]] NS::SharedPtr<MTL::Texture> load_texture(MTL::Device* device, MTL::CommandQueue* queue,
                                                        const std::string& path);
+
+/// @brief Uploads ground heights as an R16Snorm 2D texture array (value =
+///        metres / 32767) with a full mip chain, sliced west to east like
+///        load_texture(). Texel (i, j) is the grid sample itself (grid
+///        registered), not a cell centre.
+/// @return An empty pointer (with a message on stderr) on failure.
+[[nodiscard]] NS::SharedPtr<MTL::Texture> load_height_texture(MTL::Device* device, MTL::CommandQueue* queue,
+                                                              const geo::ElevationMap& map);
 
 } // namespace render
 

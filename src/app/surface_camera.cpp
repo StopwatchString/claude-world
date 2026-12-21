@@ -25,19 +25,13 @@ Enu enu_at(const geo::LatLon& focus)
     };
 }
 
-/// @brief Altitude of the camera above the ground for `camera` as given.
-double camera_altitude(const SurfaceCamera& camera)
-{
-    return simd_length(pose(camera).position) - kEarthRadiusKm;
-}
-
 /// @brief Moves the focus by `east`/`north` (degrees of longitude/latitude).
 SurfaceCamera shift(const SurfaceCamera& camera, const double dlon_deg, const double dlat_deg)
 {
     SurfaceCamera out = camera;
     out.focus.lat_deg = std::clamp(camera.focus.lat_deg + dlat_deg, -kMaxFocusLatitude, kMaxFocusLatitude);
     out.focus.lon_deg = geo::wrap_longitude(camera.focus.lon_deg + dlon_deg);
-    return constrain(out);
+    return out;
 }
 
 } // namespace
@@ -51,7 +45,7 @@ CameraPose pose(const SurfaceCamera& camera)
     const simd_double3 facing = enu.north * std::cos(heading) + enu.east * std::sin(heading);
     // From the focus, the camera sits up and back (opposite the facing).
     const simd_double3 to_camera = enu.up * std::cos(tilt) - facing * std::sin(tilt);
-    const simd_double3 target = enu.up * kEarthRadiusKm;
+    const simd_double3 target = enu.up * (kEarthRadiusKm + camera.focus_ground_km);
     const simd_double3 position = target + to_camera * camera.range_km;
     return CameraPose{
         .position = position,
@@ -61,7 +55,20 @@ CameraPose pose(const SurfaceCamera& camera)
     };
 }
 
-SurfaceCamera constrain(const SurfaceCamera& camera)
+double ground_km(const Terrain& terrain, const geo::LatLon& position)
+{
+    if (terrain.map == nullptr || terrain.exaggeration <= 0.0)
+        return 0.0;
+    return terrain.map->height_m(position) * 0.001 * terrain.exaggeration;
+}
+
+double camera_clearance_km(const SurfaceCamera& camera, const Terrain& terrain)
+{
+    const simd_double3 position = pose(camera).position;
+    return simd_length(position) - kEarthRadiusKm - ground_km(terrain, geo::from_vector(position));
+}
+
+SurfaceCamera constrain(const SurfaceCamera& camera, const Terrain& terrain)
 {
     SurfaceCamera out = camera;
     out.focus.lat_deg = std::clamp(camera.focus.lat_deg, -kMaxFocusLatitude, kMaxFocusLatitude);
@@ -69,17 +76,19 @@ SurfaceCamera constrain(const SurfaceCamera& camera)
     out.heading_deg = std::fmod(camera.heading_deg + 360.0, 360.0);
     out.tilt_deg = std::clamp(camera.tilt_deg, 0.0, kMaxTiltDeg);
     out.range_km = std::clamp(camera.range_km, kMinRangeKm, kMaxRangeKm);
-    if (camera_altitude(out) >= kMinCameraAltitudeKm)
+    out.focus_ground_km = ground_km(terrain, out.focus);
+    if (camera_clearance_km(out, terrain) >= kMinCameraAltitudeKm)
         return out;
     // Collision with the ground: find the largest tilt that stays above it.
-    // Tilt 0 always works (altitude = range >= kMinRangeKm).
+    // Tilt 0 always works (the camera is straight above the focus, at
+    // range >= kMinRangeKm over the same ground).
     double lo = 0.0;
     double hi = out.tilt_deg;
     for (int32_t i = 0; i < 40; ++i) {
         const double mid = 0.5 * (lo + hi);
         SurfaceCamera probe = out;
         probe.tilt_deg = mid;
-        if (camera_altitude(probe) >= kMinCameraAltitudeKm)
+        if (camera_clearance_km(probe, terrain) >= kMinCameraAltitudeKm)
             lo = mid;
         else
             hi = mid;

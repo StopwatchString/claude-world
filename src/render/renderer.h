@@ -5,6 +5,8 @@
 #include "Metal/Metal.hpp"
 #include "QuartzCore/QuartzCore.hpp"
 
+#include "geo/elevation.h"
+
 #include <simd/simd.h>
 
 #include <cstdint>
@@ -26,6 +28,7 @@ struct SceneUniforms {
     simd_float4x4 sky_from_world;
     simd_float4 grid;        ///< x = mode, y = width px, z = height px, w = UI scale
     simd_float4 misc;        ///< x = |cam|^2 - R^2 (km^2, precise), y = night light gain
+    simd_float4 terrain;     ///< x = height exaggeration (0 = sea-level sphere), y = top of terrain (km)
 };
 
 /// @brief Grid display mode.
@@ -62,6 +65,7 @@ struct FrameParams {
     simd_float3x3 sky_from_world;
     GridMode grid;
     float exposure;
+    float terrain_exaggeration; ///< 0 draws the Earth as a sea-level sphere
 };
 
 /// @brief A CPU-side RGBA8 image, premultiplied alpha, sRGB, top row first.
@@ -160,6 +164,10 @@ public:
     /// @return false (keeping the old texture) if the file cannot be loaded.
     [[nodiscard]] bool set_day_texture(const std::string& path);
 
+    /// @brief Uploads ground heights for terrain rendering.
+    /// @return false if the texture cannot be created.
+    [[nodiscard]] bool set_elevation(const geo::ElevationMap& map);
+
     /// @brief Replaces the glyph atlas used by annotation text.
     void set_glyph_atlas(const AlphaImage& atlas);
 
@@ -203,6 +211,9 @@ private:
     NS::SharedPtr<MTL::RenderPipelineState> m_marker_pipeline;
     NS::SharedPtr<MTL::RenderPipelineState> m_glyph_pipeline;
     NS::SharedPtr<MTL::Texture> m_glyph_atlas;
+    NS::SharedPtr<MTL::Texture> m_height;
+    NS::SharedPtr<MTL::Texture> m_height_max; ///< 1-degree dilated maxima (march acceleration)
+    float m_max_height_km = 0.0f;
     NS::SharedPtr<MTL::SamplerState> m_sampler;
     NS::SharedPtr<MTL::Texture> m_transmittance;
     NS::SharedPtr<MTL::Texture> m_multiscatter;

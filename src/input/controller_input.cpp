@@ -71,7 +71,8 @@ FrameInput ControllerInput::update(const float dt_seconds)
                    .level_view = false,
                    .toggle_help = false,
                    .toggle_sky_markers = false,
-                   .toggle_grid_labels = false};
+                   .toggle_grid_labels = false,
+                   .cycle_terrain = false};
 
     if (!m_controller) {
         m_reconnect_timer -= dt_seconds;
@@ -107,6 +108,7 @@ FrameInput ControllerInput::update(const float dt_seconds)
     out.toggle_help = pressed(state.buttons, m_prev_buttons, sc::Button::Menu);
     out.toggle_sky_markers = pressed(state.buttons, m_prev_buttons, sc::Button::LeftShoulder);
     out.toggle_grid_labels = pressed(state.buttons, m_prev_buttons, sc::Button::RightShoulder);
+    out.cycle_terrain = pressed(state.buttons, m_prev_buttons, sc::Button::Select);
     const bool up = pressed(state.buttons, m_prev_buttons, sc::Button::DpadUp);
     const bool down = pressed(state.buttons, m_prev_buttons, sc::Button::DpadDown);
     if (up || down) {

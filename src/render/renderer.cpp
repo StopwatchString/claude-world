@@ -6,6 +6,7 @@
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
 
+#include <algorithm>
 #include <cmath>
 #include <format>
 #include <iostream>
@@ -133,6 +134,9 @@ Renderer& Renderer::operator=(Renderer&& other) noexcept
         m_marker_pipeline = std::move(other.m_marker_pipeline);
         m_glyph_pipeline = std::move(other.m_glyph_pipeline);
         m_glyph_atlas = std::move(other.m_glyph_atlas);
+        m_height = std::move(other.m_height);
+        m_height_max = std::move(other.m_height_max);
+        m_max_height_km = other.m_max_height_km;
         m_sampler = std::move(other.m_sampler);
         m_transmittance = std::move(other.m_transmittance);
         m_multiscatter = std::move(other.m_multiscatter);
@@ -233,6 +237,25 @@ bool Renderer::set_day_texture(const std::string& path)
         return false;
     m_day = std::move(texture);
     return true;
+}
+
+bool Renderer::set_elevation(const geo::ElevationMap& map)
+{
+    m_height = load_height_texture(m_device.get(), m_queue.get(), map);
+    m_max_height_km = static_cast<float>(map.max_height_m()) * 0.001f;
+    // x = max height (km), y = max slope; read unfiltered by the march.
+    const std::vector<geo::CellBounds> bounds = map.coarse_bounds();
+    std::vector<simd_float2> coarse;
+    coarse.reserve(bounds.size());
+    for (const geo::CellBounds& b : bounds)
+        coarse.emplace_back(simd_make_float2(b.max_height_m * 0.001f, b.max_slope));
+    MTL::TextureDescriptor* desc = MTL::TextureDescriptor::texture2DDescriptor(MTL::PixelFormatRG32Float, 360, 180, false);
+    desc->setUsage(MTL::TextureUsageShaderRead);
+    desc->setStorageMode(MTL::StorageModeShared);
+    m_height_max = NS::TransferPtr(m_device->newTexture(desc));
+    if (m_height_max)
+        m_height_max->replaceRegion(MTL::Region::Make2D(0, 0, 360, 180), 0, coarse.data(), 360 * sizeof(simd_float2));
+    return m_height && m_height_max;
 }
 
 void Renderer::set_glyph_atlas(const AlphaImage& atlas)
@@ -338,6 +361,7 @@ void Renderer::encode(MTL::CommandBuffer* cmd, MTL::Texture* color_target, const
     const double altitude = cam_r - kEarthRadiusKm;
 
     const simd_float3x3 sky = params.sky_from_world;
+    const float exaggeration = m_height ? std::max(params.terrain_exaggeration, 0.0f) : 0.0f;
     const SceneUniforms u{
         .cam_pos = simd_make_float4(to_float(params.camera_pos), static_cast<float>(altitude)),
         .cam_right = simd_make_float4(to_float(right), tan_y * aspect),
@@ -354,6 +378,7 @@ void Renderer::encode(MTL::CommandBuffer* cmd, MTL::Texture* color_target, const
         // |cam|^2 - R^2 = h (2R + h), exact even when h is tiny.
         .misc = simd_make_float4(static_cast<float>(altitude * (2.0 * kEarthRadiusKm + altitude)), kNightLightGain,
                                  0.0f, 0.0f),
+        .terrain = simd_make_float4(exaggeration, m_max_height_km * exaggeration + 0.05f, 0.0f, 0.0f),
     };
 
     MTL::RenderPassDescriptor* pass = MTL::RenderPassDescriptor::renderPassDescriptor();
@@ -369,6 +394,10 @@ void Renderer::encode(MTL::CommandBuffer* cmd, MTL::Texture* color_target, const
     enc->setFragmentTexture(m_multiscatter.get(), 1);
     enc->setFragmentTexture(m_day.get(), 2);
     enc->setFragmentTexture(m_night.get(), 3);
+    if (m_height) {
+        enc->setFragmentTexture(m_height.get(), 4);
+        enc->setFragmentTexture(m_height_max.get(), 5);
+    }
     enc->setFragmentSamplerState(m_sampler.get(), 0);
     enc->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0), NS::UInteger(3));
 

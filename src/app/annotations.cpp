@@ -237,12 +237,19 @@ void add_body(Builder& builder, const Basis& b, const Viewport& viewport, const 
                    color);
 }
 
+/// @brief World position of the ground at `position`.
+simd_double3 ground_point(const Terrain& terrain, const geo::LatLon& position)
+{
+    return geo::to_unit_vector(position) * (kEarthRadiusKm + ground_km(terrain, position));
+}
+
 /// @brief Marks the ground point with `body` straight overhead.
 void add_overhead(Builder& builder, const Basis& b, const Viewport& viewport, const ui::GlyphAtlas& atlas,
-                  const simd_double3 body_dir, const std::string& name, const simd_float4 color)
+                  const Terrain& terrain, const simd_double3 body_dir, const std::string& name,
+                  const simd_float4 color)
 {
-    const simd_double3 ground = simd_normalize(body_dir) * kEarthRadiusKm;
-    if (!surface_visible(b.position, ground))
+    const simd_double3 ground = ground_point(terrain, geo::from_vector(body_dir));
+    if (!surface_visible(b.position, simd_normalize(ground) * kEarthRadiusKm))
         return;
     const ScreenPoint sp = to_screen(b, viewport, ground - b.position);
     const simd_float2 p = sp.px;
@@ -260,10 +267,11 @@ void add_overhead(Builder& builder, const Basis& b, const Viewport& viewport, co
 
 /// @brief Pixel distance on screen between two surface points, or 0 if
 ///        either is hidden or behind the camera.
-double screen_spacing(const Basis& b, const Viewport& viewport, const geo::LatLon& a, const geo::LatLon& c)
+double screen_spacing(const Basis& b, const Viewport& viewport, const Terrain& terrain, const geo::LatLon& a,
+                      const geo::LatLon& c)
 {
-    const simd_double3 pa = geo::to_unit_vector(a) * kEarthRadiusKm;
-    const simd_double3 pc = geo::to_unit_vector(c) * kEarthRadiusKm;
+    const simd_double3 pa = ground_point(terrain, a);
+    const simd_double3 pc = ground_point(terrain, c);
     const ScreenPoint sa = to_screen(b, viewport, pa - b.position);
     const ScreenPoint sc = to_screen(b, viewport, pc - b.position);
     if (!sa.in_front || !sc.in_front)
@@ -286,8 +294,8 @@ simd_float4 level_color(const double value, const double step)
 
 /// @brief The finest ladder step whose labels would sit at least the
 ///        minimum spacing apart around the focus along one axis.
-double label_step(const Basis& b, const Viewport& viewport, const std::vector<double>& ladder,
-                  const geo::LatLon& focus, const bool latitude)
+double label_step(const Basis& b, const Viewport& viewport, const Terrain& terrain,
+                  const std::vector<double>& ladder, const geo::LatLon& focus, const bool latitude)
 {
     const double min_px = kMinLabelSpacingPoints * viewport.scale;
     double best = ladder.front();
@@ -297,7 +305,7 @@ double label_step(const Basis& b, const Viewport& viewport, const std::vector<do
             other.lat_deg += focus.lat_deg + step > 90.0 ? -step : step;
         else
             other.lon_deg += step;
-        if (screen_spacing(b, viewport, focus, other) < min_px)
+        if (screen_spacing(b, viewport, terrain, focus, other) < min_px)
             break;
         best = step;
     }
@@ -307,7 +315,7 @@ double label_step(const Basis& b, const Viewport& viewport, const std::vector<do
 /// @brief Labels the grid lines of one axis where they cross the line of the
 ///        other axis through the focus, nearest the focus first.
 void add_axis_labels(Builder& builder, const Basis& b, const Viewport& viewport, const ui::GlyphAtlas& atlas,
-                     const geo::LatLon& focus, const double step, const bool latitude)
+                     const Terrain& terrain, const geo::LatLon& focus, const double step, const bool latitude)
 {
     const float pt = viewport.scale;
     const double centre_value = latitude ? focus.lat_deg : focus.lon_deg;
@@ -327,8 +335,8 @@ void add_axis_labels(Builder& builder, const Basis& b, const Viewport& viewport,
             if (!latitude && value <= -180.0 + 1e-9)
                 value += 360.0;
             const geo::LatLon at = latitude ? geo::LatLon{value, focus.lon_deg} : geo::LatLon{focus.lat_deg, value};
-            const simd_double3 ground = geo::to_unit_vector(at) * kEarthRadiusKm;
-            if (!surface_visible(b.position, ground))
+            const simd_double3 ground = ground_point(terrain, at);
+            if (!surface_visible(b.position, geo::to_unit_vector(at) * kEarthRadiusKm))
                 continue;
             const ScreenPoint sp = to_screen(b, viewport, ground - b.position);
             const simd_float2 p = sp.px;
@@ -387,16 +395,16 @@ render::Annotations build_annotations(const render::FrameParams& frame, const Vi
         add_body(builder, b, viewport, atlas, sun, 1.5e8, kSunAngularRadius, "Sun", kSunColor);
         add_body(builder, b, viewport, atlas, to_moon, simd_length(to_moon),
                  kMoonRadiusKm / simd_length(to_moon), "Moon", kMoonColor);
-        add_overhead(builder, b, viewport, atlas, sun, "Sun overhead", kSunColor);
-        add_overhead(builder, b, viewport, atlas, moon, "Moon overhead", kMoonColor);
+        add_overhead(builder, b, viewport, atlas, settings.terrain, sun, "Sun overhead", kSunColor);
+        add_overhead(builder, b, viewport, atlas, settings.terrain, moon, "Moon overhead", kMoonColor);
     }
 
     const std::vector<double> ladder = grid_ladder(frame.grid);
     if (settings.grid_labels && !ladder.empty()) {
-        const double lat_step = label_step(b, viewport, ladder, settings.focus, true);
-        const double lon_step = label_step(b, viewport, ladder, settings.focus, false);
-        add_axis_labels(builder, b, viewport, atlas, settings.focus, lat_step, true);
-        add_axis_labels(builder, b, viewport, atlas, settings.focus, lon_step, false);
+        const double lat_step = label_step(b, viewport, settings.terrain, ladder, settings.focus, true);
+        const double lon_step = label_step(b, viewport, settings.terrain, ladder, settings.focus, false);
+        add_axis_labels(builder, b, viewport, atlas, settings.terrain, settings.focus, lat_step, true);
+        add_axis_labels(builder, b, viewport, atlas, settings.terrain, settings.focus, lon_step, false);
     }
     return builder.out;
 }

@@ -8,6 +8,7 @@
 #include "geo/geo.h"
 #include "app/surface_camera.h"
 #include "geo/dms.h"
+#include "geo/elevation.h"
 
 #include <simd/simd.h>
 
@@ -100,7 +101,7 @@ void test_camera()
     // North-up, straight down: the camera is straight above the focus, looks
     // at it, and screen up is north.
     const app::SurfaceCamera top{.focus = {.lat_deg = 40.0, .lon_deg = -100.0}, .heading_deg = 0.0, .tilt_deg = 0.0,
-                                 .range_km = 500.0};
+                                 .range_km = 500.0, .focus_ground_km = 0.0};
     const app::CameraPose p = app::pose(top);
     const simd_double3 focus = geo::to_unit_vector(top.focus) * app::kEarthRadiusKm;
     expect_near_g("top altitude", p.altitude_km, 500.0, 1e-6);
@@ -109,13 +110,16 @@ void test_camera()
 
     // Collision: a near-horizontal tilt at close range would put the camera
     // under the ground; constrain() lowers the tilt to stay above it.
+    const app::Terrain sea{.map = nullptr, .exaggeration = 1.0};
     const app::SurfaceCamera low = app::constrain(app::SurfaceCamera{
-        .focus = {.lat_deg = 10.0, .lon_deg = 20.0}, .heading_deg = 30.0, .tilt_deg = 89.0, .range_km = 0.1});
+        .focus = {.lat_deg = 10.0, .lon_deg = 20.0}, .heading_deg = 30.0, .tilt_deg = 89.0, .range_km = 0.1,
+        .focus_ground_km = 0.0}, sea);
     expect_g("tilt reduced", low.tilt_deg < 89.0);
-    expect_g("camera above ground", app::pose(low).altitude_km >= app::kMinCameraAltitudeKm - 1e-9);
+    expect_g("camera above ground", app::camera_clearance_km(low, sea) >= app::kMinCameraAltitudeKm - 1e-9);
     // Far away the same tilt is fine.
     const app::SurfaceCamera far = app::constrain(app::SurfaceCamera{
-        .focus = {.lat_deg = 10.0, .lon_deg = 20.0}, .heading_deg = 30.0, .tilt_deg = 60.0, .range_km = 20000.0});
+        .focus = {.lat_deg = 10.0, .lon_deg = 20.0}, .heading_deg = 30.0, .tilt_deg = 60.0, .range_km = 20000.0,
+        .focus_ground_km = 0.0}, sea);
     expect_near_g("tilt kept when clear", far.tilt_deg, 60.0, 1e-9);
 
     // Grid stepping with heading 0 walks exactly along lat/long.
@@ -184,12 +188,51 @@ void test_ephemeris()
 
 } // namespace
 
+void test_terrain()
+{
+    // 8 x 5 lattice: lon -180, -135, ... 135; lat 90, 45, 0, -45, -90.
+    std::vector<int16_t> samples(8 * 5, 3000);
+    samples[2 * 8 + 4] = -500; // lat 0, lon 0: below sea level -> clamped to 0
+    const std::optional<geo::ElevationMap> map = geo::ElevationMap::from_samples(8, 5, samples);
+    expect_g("map built", map.has_value());
+    if (!map)
+        return;
+    expect_near_g("clamped", map->height_m({.lat_deg = 0.0, .lon_deg = 0.0}), 0.0, 1e-9);
+    expect_near_g("bilinear", map->height_m({.lat_deg = 0.0, .lon_deg = 22.5}), 1500.0, 1e-6);
+    expect_near_g("wraps 180", map->height_m({.lat_deg = 0.0, .lon_deg = 179.0}), 3000.0, 1e-6);
+    expect_g("bad size", !geo::ElevationMap::from_samples(8, 4, samples).has_value());
+
+    // On a 3 km plateau the focus sits on the ground and the camera stays
+    // above it, even looking along the ground from 100 m.
+    const app::Terrain plateau{.map = &*map, .exaggeration = 1.0};
+    const app::SurfaceCamera cam = app::constrain(
+        app::SurfaceCamera{.focus = {.lat_deg = 60.0, .lon_deg = -150.0}, .heading_deg = 10.0, .tilt_deg = 89.0,
+                           .range_km = 0.1, .focus_ground_km = 0.0},
+        plateau);
+    expect_near_g("focus on ground", cam.focus_ground_km, 3.0, 1e-9);
+    expect_g("above plateau", app::camera_clearance_km(cam, plateau) >= app::kMinCameraAltitudeKm - 1e-9);
+    const app::Terrain doubled{.map = &*map, .exaggeration = 2.0};
+    expect_near_g("exaggeration", app::ground_km(doubled, {.lat_deg = 60.0, .lon_deg = -150.0}), 6.0, 1e-9);
+
+    const std::optional<geo::ElevationMap> etopo = geo::ElevationMap::load_etopo1("assets/etopo1_ice_g_i2.bin");
+    if (!etopo) {
+        std::cout << "SKIP ETOPO1 tests: assets/etopo1_ice_g_i2.bin missing (scripts/fetch-assets.sh)\n";
+        return;
+    }
+    expect_g("everest", etopo->height_m({.lat_deg = 27.988, .lon_deg = 86.925}) > 7000.0);
+    const double denver = etopo->height_m({.lat_deg = 39.7392, .lon_deg = -104.9903});
+    expect_g("denver", denver > 1500.0 && denver < 1750.0);
+    expect_near_g("pacific", etopo->height_m({.lat_deg = 0.0, .lon_deg = -140.0}), 0.0, 1e-9);
+    expect_g("max", etopo->max_height_m() > 8000);
+}
+
 int main()
 {
     test_geo();
     test_astro();
     test_dms();
     test_camera();
+    test_terrain();
     test_ephemeris();
     if (g_failures == 0)
         std::cout << "all tests passed\n";

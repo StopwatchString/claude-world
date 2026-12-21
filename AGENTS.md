@@ -13,7 +13,9 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
 
 - First, once per checkout: `scripts/fetch-assets.sh` (≈65 MB into `assets/`,
   gitignored): JPL `de440s.bsp`, Blue Marble `earth_day_MM.jpg`, Black Marble
-  `earth_night.jpg`. `scripts/fetch-assets.sh --hires` adds the 21600x10800
+  `earth_night.jpg`, NOAA ETOPO1 ground heights `etopo1_ice_g_i2.bin`
+  (≈320 MB download, 467 MB unpacked; optional: without it the Earth is a
+  sea-level sphere). `scripts/fetch-assets.sh --hires` adds the 21600x10800
   months (`earth_day_MM_hires.jpg`, ≈340 MB total, 2 km/pixel), which the app
   prefers when present. The app runs from the repo root (relative asset paths;
   a worktree can symlink `assets` to the main checkout's).
@@ -21,7 +23,8 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
   astro, and DE440s vs JPL Horizons reference values; skipped without assets).
 - `build/world-renderer [--capture out.png] [--bench] [--utc
   2026-12-21T17:00:00Z] [--view lat lon range_km heading_deg tilt_deg]
-  [--grid off|degrees|dms] [--no-help] [--no-labels] [--no-markers]`. `--capture` renders one 2560x1600
+  [--grid off|degrees|dms] [--no-help] [--no-labels] [--no-markers]
+  [--terrain 0|1|2|5|10]`. `--capture` renders one 2560x1600
   frame offscreen to a PNG; use it to check visual changes. `--bench` prints
   the average GPU time per frame for that view. `screencapture -x` of the live
   window also works (Ghostty has Screen Recording permission).
@@ -43,7 +46,7 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
   (-180, 180] east positive.
 - Rendering happens in the Earth-fixed frame: the Earth never moves; the
   Sun, Moon and sky are rotated into it each frame. Distances in km (Earth is
-  a 6371 km sphere; no elevation data, so "ground" means sea level). The CPU
+  a 6371 km sphere plus ETOPO1 ground heights; seas are flat at sea level). The CPU
   keeps the camera in double precision; the shader gets `c = h(2R + h)` for
   precise near-surface ray-sphere hits.
 - Time: UTC (`system_clock`) → JD (UT, ≈UT1) for GMST; TT = UTC + 37 s +
@@ -54,10 +57,18 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
   Earth-fixed. Chain: J2000 → precession (IAU 1976) → GMST spin. Nutation,
   aberration, light time, polar motion ignored (< ~0.015 deg total).
   Verified against JPL Horizons in `tests/tests.cpp`.
+- Terrain: `geo::ElevationMap` (ETOPO1, 1 arc-minute, below-sea-level
+  clamped to 0) on the CPU for collision, and an R16Snorm texture array
+  (+ a 1-degree grid of max height and max slope) on the GPU. The shader ray
+  marches the height field with slope-bounded steps, bisects the crossing,
+  filters heights exactly (not by hardware) when a sample spans 2+ pixels,
+  and lights slopes from the height gradient. `app::Terrain` carries the
+  map and the exaggeration (View button: 1x/2x/5x/10x/off).
 - Camera: `app::SurfaceCamera` = focus lat/lon on the surface, heading (0 =
   north at the top of the screen), tilt (0 = straight down, toward 89 = at the
-  horizon) and range (20 m .. 800,000 km). `constrain()` lowers the tilt
-  so the camera stays ≥ 5 m above the ground. The focus is always at screen
+  horizon) and range (20 m .. 800,000 km). `constrain(camera, terrain)`
+  puts the focus on the ground and lowers the tilt so the camera stays ≥ 5 m
+  above the ground below it. The focus is always at screen
   centre (orange reticle).
 - Atmosphere: Hillaire 2020 parameters (Rayleigh, Mie, ozone; 100 km thick).
   Transmittance and multiple-scattering LUTs are built once at startup by
@@ -88,6 +99,7 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
 - Y: grid off → degrees → degrees + arc-minutes (cyan) + arc-seconds (pink);
   levels fade in by on-screen spacing. Equator/prime meridian gold.
 - X: north up, look straight down. Menu: show/hide the controls list.
+- View: terrain exaggeration 1x → 2x → 5x → 10x → off.
 - Left bumper: Sun/Moon highlights. Right bumper: grid labels (shown while
   the grid is on).
 - Left trackpad left/right: time, one step per detent (haptic tick on the
@@ -102,7 +114,8 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
 2. Earth surface, UTC-driven Sun/Moon from DE440s, day/night, grid, zoom — done.
 3. Real star catalog skybox (e.g. Hipparcos/Yale BSC) in the J2000 frame.
 4. Atmospheric scattering (Hillaire 2020) and surface camera — done.
-5. Terrain elevation (collision currently against sea level).
+5. Terrain elevation (ETOPO1) with collision — done. Possible next: terrain
+   shadows at low sun; higher-resolution heights for small areas.
 6. Streamed imagery for close zoom (e.g. NASA GIBS WMTS tiles) — not yet; the
    user asked not to build live fetching for now.
 7. Moon texture and orientation (libration); clouds.

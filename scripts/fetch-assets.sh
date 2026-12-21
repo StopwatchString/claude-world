@@ -32,6 +32,15 @@ done
 
 fetch https://assets.science.nasa.gov/content/dam/science/esd/eo/images/imagerecords/144000/144898/BlackMarble_2016_01deg.jpg assets/earth_night.jpg
 
+# Ground heights: NOAA ETOPO1 (1 arc-minute, ice surface, grid-registered
+# int16). ~320 MB download, 467 MB unpacked.
+if [ ! -s assets/etopo1_ice_g_i2.bin ]; then
+    fetch https://www.ngdc.noaa.gov/mgg/global/relief/ETOPO1/data/ice_surface/grid_registered/binary/etopo1_ice_g_i2.zip \
+        assets/etopo1_ice_g_i2.zip
+    unzip -o -q assets/etopo1_ice_g_i2.zip etopo1_ice_g_i2.bin -d assets
+    rm assets/etopo1_ice_g_i2.zip
+fi
+
 if [ "${1:-}" = "--hires" ]; then
     i=1
     for month in january february march april may june july august september october november december; do

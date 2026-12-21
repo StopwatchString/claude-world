@@ -205,6 +205,7 @@ struct SceneUniforms {
     float4x4 sky_from_world; // Earth-fixed -> J2000 celestial rotation
     float4 grid;        // x = mode (0 off, 1 degrees, 2 + minutes/seconds), y = width px, z = height px, w = scale
     float4 misc;        // x = |cam|^2 - kBottom^2 (precise), y = night light gain
+    float4 terrain;     // x = height exaggeration (0 = sea-level sphere), y = top of terrain (km)
 };
 
 struct FullscreenOut {
@@ -270,6 +271,168 @@ float3 sample_equirect(texture2d_array<float> tex, sampler s, float lat, float l
     return tex.sample(s, float2(u - slice, v), uint(slice), gradient2d(float2(du.x, dv.x), float2(du.y, dv.y))).rgb;
 }
 
+// ------------------------------------------------------------ terrain
+// Ground heights (ETOPO1, grid registered: texel (i, j) is the sample at
+// lon -180 + i * 360 / W, lat 90 - j * 180 / (H - 1)), R16Snorm = m / 32767,
+// sliced west to east into array layers like the day texture.
+
+constant float kSnormKm = 32.767;
+
+// One level-0 sample (Snorm value) at global column x (wrapped) and row y.
+float terrain_texel(texture2d_array<float> tex, int x, int y)
+{
+    const int slice_w = int(tex.get_width());
+    const int width = slice_w * int(tex.get_array_size());
+    x = (x % width + width) % width;
+    y = clamp(y, 0, int(tex.get_height()) - 1);
+    const int slice = x / slice_w;
+    return tex.read(uint2(x - slice * slice_w, y), uint(slice), 0).r;
+}
+
+// Ground height (km, exaggerated) under unit direction n. `lod` is
+// log2(pixel footprint / texel) and may be negative (magnified).
+float terrain_height(texture2d_array<float> tex, sampler s, float3 n, float lod, float exaggeration)
+{
+    const float slices = float(tex.get_array_size());
+    const float slice_w = float(tex.get_width());
+    const float h = float(tex.get_height());
+    const float lat = asin(clamp(n.z, -1.0, 1.0));
+    const float lon = atan2(n.y, n.x);
+    const float x = (lon / (2.0 * kPi) + 0.5) * slice_w * slices; // in samples
+    const float y = (0.5 - lat / kPi) * (h - 1.0);
+    if (lod < -1.0) {
+        // Close up (a texel spans 2+ pixels): bilinear in full float precision. Hardware filtering
+        // quantizes weights to 1/256 of a texel (~7 m at 1 arc-minute),
+        // which shows as steps on slopes and skylines.
+        const float fx = floor(x);
+        const float fy = min(floor(y), h - 2.0);
+        const float2 a = float2(x - fx, y - fy);
+        const float h00 = terrain_texel(tex, int(fx), int(fy));
+        const float h10 = terrain_texel(tex, int(fx) + 1, int(fy));
+        const float h01 = terrain_texel(tex, int(fx), int(fy) + 1);
+        const float h11 = terrain_texel(tex, int(fx) + 1, int(fy) + 1);
+        const float v = mix(mix(h00, h10, a.x), mix(h01, h11, a.x), a.y);
+        return v * kSnormKm * exaggeration;
+    }
+    const float slice = clamp(floor((x + 0.5) / slice_w), 0.0, slices - 1.0);
+    const float2 uv = float2((x - slice * slice_w + 0.5) / slice_w, (y + 0.5) / h);
+    return tex.sample(s, uv, uint(slice), level(max(lod, 0.0))).r * kSnormKm * exaggeration;
+}
+
+struct TerrainHit {
+    float t; // distance along the ray, -1 if the ray misses the ground
+    float h; // ground height at the hit (km)
+    float lod;
+};
+
+// Ray march against the height field between the top of the terrain
+// (R + shell) and the sea-level sphere. Altitudes use the precise
+// c = |ro|^2 - R^2 so marching stays stable a few metres above the ground.
+// Steps are a fraction of the height above the ground (safe for slopes up
+// to ~1:1 at 1x), never shorter than half a pixel's footprint; the march
+// stops once it is below the ground and bisects back to the surface.
+TerrainHit march_terrain(float3 ro, float3 rd, float c, float t_sea, float shell, float exaggeration,
+                         float pix_angle, texture2d_array<float> tex, texture2d<float> coarse, sampler s)
+{
+    TerrainHit out;
+    out.t = t_sea;
+    out.h = 0.0;
+    out.lod = 0.0;
+    const float b = dot(ro, rd);
+    const float c_shell = c - shell * (2.0 * kBottom + shell);
+    const float disc = b * b - c_shell;
+    if (disc <= 0.0)
+        return out; // misses the terrain shell, so the sea sphere too
+    const float sq = sqrt(disc);
+    float t0 = 0.0;
+    if (c_shell > 0.0) {
+        if (b >= 0.0)
+            return out; // above the shell and looking away from it
+        t0 = c_shell / (-b + sq); // near root, without cancellation
+    }
+    float t1 = -b + sq; // leaves the shell
+    if (t_sea > 0.0)
+        t1 = min(t1, t_sea);
+
+    const float texel_km = 2.0 * kPi * kBottom / (float(tex.get_width()) * float(tex.get_array_size()));
+    float t = t0;
+    float t_prev = t0;
+    bool hit = false;
+    for (int i = 0; i < 200; ++i) {
+        const float q = c + t * (2.0 * b + t);                  // |p|^2 - R^2
+        const float alt = q / (sqrt(kBottom * kBottom + q) + kBottom);
+        const float foot = max(t * pix_angle, 1e-4);
+        const float lod = log2(foot / texel_km);
+        const float3 n = normalize(ro + rd * t);
+        const float d = alt - terrain_height(tex, s, n, lod, exaggeration);
+        if (d <= 0.0) {
+            hit = true; // crossed into the ground: refine below
+            break;
+        }
+        // Region bounds (1-degree cell, dilated): highest ground and steepest
+        // slope within a cell width. Height field with slope <= m: a ray
+        // that loses `descent` km of altitude per km and moves `horiz` km
+        // sideways cannot reach the ground within d / (descent + m * horiz).
+        const float lat = asin(clamp(n.z, -1.0, 1.0));
+        const float lon = atan2(n.y, n.x);
+        const uint2 cell = uint2(clamp(int((lon / kPi * 0.5 + 0.5) * 360.0), 0, 359),
+                                 clamp(int((0.5 - lat / kPi) * 180.0), 0, 179));
+        const float2 bound = coarse.read(cell).xy;
+        const float cell_km = 0.9 * (kPi / 180.0) * kBottom * max(cos(lat), 0.02);
+        const float vert = dot(rd, n);
+        const float descent = max(-vert, 0.0);
+        const float horiz = sqrt(max(1.0 - vert * vert, 0.0));
+        float skip = min(0.9 * d / max(descent + bound.y * exaggeration * horiz, 1e-3), cell_km);
+        const float clear = alt - bound.x * exaggeration;
+        if (clear > 0.0)
+            skip = max(skip, min(cell_km, clear / max(descent, 1e-3)));
+        t_prev = t;
+        t += max(skip, foot);
+        if (t >= t1)
+            break;
+    }
+    if (!hit) {
+        if (t < t1) {
+            hit = true; // out of steps while skimming the ground: call it ground
+        } else {
+            out.t = t_sea > 0.0 ? t_sea : -1.0;
+            return out;
+        }
+    }
+    // Refine between the last point above and the first below the ground.
+    float lo = t_prev;
+    float hi = t;
+    for (int i = 0; i < 8; ++i) {
+        const float mid = 0.5 * (lo + hi);
+        const float q = c + mid * (2.0 * b + mid);
+        const float alt = q / (sqrt(kBottom * kBottom + q) + kBottom);
+        const float lod = log2(max(mid * pix_angle, 1e-4) / texel_km);
+        if (alt > terrain_height(tex, s, normalize(ro + rd * mid), lod, exaggeration))
+            lo = mid;
+        else
+            hi = mid;
+    }
+    out.t = hi;
+    out.lod = log2(max(hi * pix_angle, 1e-4) / texel_km);
+    out.h = terrain_height(tex, s, normalize(ro + rd * hi), out.lod, exaggeration);
+    return out;
+}
+
+// Surface normal of the height field at unit direction n (world frame).
+float3 terrain_normal(texture2d_array<float> tex, sampler s, float3 n, float lod, float exaggeration)
+{
+    const float texel = 2.0 * kPi / (float(tex.get_width()) * float(tex.get_array_size()));
+    const float delta = texel * exp2(max(lod, 0.0)); // radians on the sphere
+    const float3 east = normalize(float3(-n.y, n.x, 0.0) + float3(1e-9, 0.0, 0.0));
+    const float3 north = cross(n, east);
+    const float he = terrain_height(tex, s, normalize(n + east * delta), lod, exaggeration);
+    const float hw = terrain_height(tex, s, normalize(n - east * delta), lod, exaggeration);
+    const float hn = terrain_height(tex, s, normalize(n + north * delta), lod, exaggeration);
+    const float hs = terrain_height(tex, s, normalize(n - north * delta), lod, exaggeration);
+    const float span = 2.0 * delta * kBottom; // km
+    return normalize(n - east * ((he - hw) / span) - north * ((hn - hs) / span));
+}
+
 float wrap_pi(float a) { return a - 2.0 * kPi * round(a / (2.0 * kPi)); }
 
 // 1 on a line at multiples of `step` (same units as `value`), 0 elsewhere,
@@ -301,6 +464,8 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
                          texture2d<float> ms [[texture(1)]],
                          texture2d_array<float> day_tex [[texture(2)]],
                          texture2d_array<float> night_tex [[texture(3)]],
+                         texture2d_array<float> height_tex [[texture(4)]],
+                         texture2d<float> height_max [[texture(5)]],
                          sampler samp [[sampler(0)]])
 {
     const float2 size = u.grid.yz;
@@ -312,7 +477,18 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
     const float exposure = u.cam_forward.w;
 
     // --- what does the ray hit?
-    const float t_ground = ray_sphere_c(ro, rd, u.misc.x);
+    const float exaggeration = u.terrain.x;
+    const float pix_angle = 2.0 * u.cam_up.w / size.y; // radians per pixel
+    float t_ground = ray_sphere_c(ro, rd, u.misc.x);
+    float ground_h = 0.0;
+    float ground_lod = 0.0;
+    if (exaggeration > 0.0) {
+        const TerrainHit th = march_terrain(ro, rd, u.misc.x, t_ground, u.terrain.y, exaggeration, pix_angle,
+                                            height_tex, height_max, samp);
+        t_ground = th.t;
+        ground_h = th.h;
+        ground_lod = th.lod;
+    }
     const float3 moon_rel = ro - u.moon_pos.xyz;
     const float t_moon = ray_sphere(moon_rel, rd, u.moon_pos.w);
     const bool hits_ground = t_ground > 0.0;
@@ -411,9 +587,18 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
         const float3 albedo = sample_equirect(day_tex, samp, lat, lon, dlat, dlon);
         const float3 lights = sample_equirect(night_tex, samp, lat, lon, dlat, dlon);
         const float mu_s = dot(n, sun);
-        const float3 t_sun = sun_transmittance(trans, kBottom, mu_s);
-        const float3 sky_light = multiscatter(ms, kBottom, mu_s) * 2.0 * kPi; // rough skylight
-        surface = albedo / kPi * (t_sun * saturate(mu_s) + sky_light * 0.25);
+        const float3 t_sun = sun_transmittance(trans, kBottom + ground_h, mu_s);
+        const float3 sky_light = multiscatter(ms, kBottom + ground_h, mu_s) * 2.0 * kPi; // rough skylight
+        // Relief lighting: slopes facing the Sun brighten, away darken. The
+        // geometric terminator (mu_s) still decides day and night.
+        float sun_term = saturate(mu_s);
+        float sky_term = 1.0;
+        if (exaggeration > 0.0) {
+            const float3 tn = terrain_normal(height_tex, samp, n, ground_lod, exaggeration);
+            sun_term = saturate(dot(tn, sun)) * smoothstep(-0.02, 0.04, mu_s);
+            sky_term = 0.5 + 0.5 * dot(tn, n);
+        }
+        surface = albedo / kPi * (t_sun * sun_term + sky_light * 0.25 * sky_term);
         const float night = 1.0 - smoothstep(-0.12, 0.05, mu_s);
         surface += lights * lights * u.misc.y * night / exposure;
     }
