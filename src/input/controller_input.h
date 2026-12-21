@@ -10,26 +10,29 @@
 
 namespace input {
 
-/// @brief What the controller asked for during one frame.
+/// @brief What the controller asked for during one frame. Directions use
+///        "grab the planet" semantics: +x moves the surface facing the camera
+///        right on screen, +y moves it up.
 struct FrameInput {
-    float yaw_deg;   ///< orbit about the view's up axis; + moves the facing surface right
-    float pitch_deg; ///< orbit about the view's right axis; + moves the facing surface up
-    bool reset;      ///< restore the initial camera orbit
+    simd_float2 stick; ///< right stick after deadzone/curve, -1..1 per axis
+    int32_t pad_steps_x; ///< whole trackpad detents crossed this frame
+    int32_t pad_steps_y;
+    float zoom;          ///< right trigger - left trigger, -1..1 (+ = closer)
+    bool reset;          ///< A: restore the initial camera
+    bool toggle_grid;    ///< Y: lat/long lines and sub-solar/lunar markers
 };
 
 /// @brief Turns Steam Controller state into rotation input.
 ///
-/// Right stick: continuous rotation, rate proportional to deflection.
-/// Right trackpad: segmented ("detent") rotation. Finger travel accumulates,
-/// and every `tick_length()` of travel along an axis emits exactly one
-/// `kDegreesPerTick` step plus one haptic tick on the right pad, so every
-/// click you feel is one step on screen. D-pad up/down changes the number of
-/// ticks across the pad (sensitivity); A resets the camera.
+/// Right stick: continuous motion, reported as a shaped -1..1 value.
+/// Right trackpad: segmented ("detent") motion. Finger travel accumulates,
+/// and every `tick_length()` of travel along an axis emits exactly one step
+/// plus one haptic tick on the right pad, so every click you feel is one
+/// step on screen. Triggers zoom. D-pad up/down changes the number of ticks
+/// across the pad (sensitivity); A resets the camera; Y toggles the grid.
 /// If no controller is connected, it retries opening one every few seconds.
 class ControllerInput final {
 public:
-    static constexpr float kDegreesPerTick = 1.0f;
-
     ControllerInput();
     ~ControllerInput();
 
@@ -54,7 +57,7 @@ private:
     [[nodiscard]] float tick_length() const;
 
     /// @brief Converts trackpad travel into whole ticks and fires the haptic
-    ///        pulses for them. Adds the resulting rotation to `out`.
+    ///        pulses for them. Adds the resulting steps to `out`.
     void apply_trackpad(const sc::TrackpadState& pad, float dt_seconds, FrameInput& out);
 
     std::optional<sc::Controller> m_controller;

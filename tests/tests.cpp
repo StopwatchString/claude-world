@@ -1,6 +1,9 @@
 // Minimal self-contained unit tests for the non-GPU code (no framework
 // dependency): geo conversions, astro time, and the sphere mesh.
 
+#include "astro/frames.h"
+#include "astro/spk.h"
+#include "astro/sun_moon.h"
 #include "astro/time.h"
 #include "geo/geo.h"
 #include "render/sphere_mesh.h"
@@ -12,6 +15,7 @@
 #include <cstdint>
 #include <format>
 #include <iostream>
+#include <optional>
 #include <string_view>
 
 namespace {
@@ -94,6 +98,60 @@ void test_sphere_mesh()
     expect_g("triangles face outward", outward);
 }
 
+/// @brief Right ascension / declination (degrees) of a vector.
+geo::LatLon ra_dec(const simd_double3 v)
+{
+    const geo::LatLon ll = geo::from_vector(v);
+    return {.lat_deg = ll.lat_deg, .lon_deg = ll.lon_deg < 0.0 ? ll.lon_deg + 360.0 : ll.lon_deg};
+}
+
+/// @brief Checks the DE440s reader and frame chain against JPL Horizons.
+/// Reference values: Horizons API, 2026-12-21 (fetched 2026-12-21).
+void test_ephemeris()
+{
+    const std::optional<astro::SpkFile> spk = astro::SpkFile::open("assets/de440s.bsp");
+    if (!spk) {
+        std::cout << "SKIP ephemeris tests: assets/de440s.bsp missing (scripts/fetch-assets.sh)\n";
+        return;
+    }
+
+    // Geometric geocentric ICRF vectors at JD 2461395.5 TDB (VEC_CORR=NONE), km.
+    const double et = (2461395.5 - astro::kJ2000) * 86400.0;
+    const simd_double3 earth = *spk->barycentric(astro::naif::kEarth, et);
+    const simd_double3 sun = *spk->barycentric(astro::naif::kSun, et) - earth;
+    const simd_double3 moon = *spk->barycentric(astro::naif::kMoon, et) - earth;
+    expect_near_g("sun x", sun.x, -3.231815235322593e+06, 1.0);
+    expect_near_g("sun y", sun.y, -1.350004128083011e+08, 1.0);
+    expect_near_g("sun z", sun.z, -5.851935489929536e+07, 1.0);
+    expect_near_g("moon x", moon.x, 2.545251257885644e+05, 0.01);
+    expect_near_g("moon y", moon.y, 2.278400541710348e+05, 0.01);
+    expect_near_g("moon z", moon.z, 1.342073709888459e+05, 0.01);
+
+    // Apparent RA/Dec of date at 2026-12-21 00:00 UTC (Horizons quantity 2).
+    // We apply precession but not nutation/aberration/light-time, which
+    // together stay under ~0.015 deg; the ~0.4 deg of precession since
+    // J2000 must be right for this to pass.
+    const std::chrono::system_clock::time_point utc{std::chrono::seconds(1797811200)};
+    const std::optional<astro::SunMoon> sm = astro::sun_moon(*spk, utc);
+    expect_g("sun_moon covers 2026", sm.has_value());
+    if (!sm)
+        return;
+    const simd_double3x3 p = astro::precession_j2000_to_date(astro::julian_date_tt(utc));
+    const geo::LatLon sun_app = ra_dec(simd_mul(p, sm->sun_j2000_km));
+    const geo::LatLon moon_app = ra_dec(simd_mul(p, sm->moon_j2000_km));
+    expect_near_g("sun RA of date", sun_app.lon_deg, 269.036712195, 0.02);
+    expect_near_g("sun Dec of date", sun_app.lat_deg, -23.434473958, 0.02);
+    expect_near_g("moon RA of date", moon_app.lon_deg, 42.232486150, 0.02);
+    expect_near_g("moon Dec of date", moon_app.lat_deg, 21.565530906, 0.02);
+
+    // Sub-solar point at the December solstice, 00:00 UTC: latitude is the
+    // Sun's declination, and the Sun is over the antimeridian give or take
+    // the equation of time (~0.5 deg).
+    const geo::LatLon subsolar = geo::from_vector(sm->sun_km);
+    expect_near_g("sub-solar latitude", subsolar.lat_deg, -23.43, 0.05);
+    expect_g("sub-solar longitude near 180", std::fabs(subsolar.lon_deg) > 179.0);
+}
+
 } // namespace
 
 int main()
@@ -101,6 +159,7 @@ int main()
     test_geo();
     test_astro();
     test_sphere_mesh();
+    test_ephemeris();
     if (g_failures == 0)
         std::cout << "all tests passed\n";
     return g_failures == 0 ? 0 : 1;

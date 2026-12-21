@@ -32,4 +32,14 @@ double gmst_degrees(const double jd)
     return gmst;
 }
 
+double ephemeris_seconds(const std::chrono::system_clock::time_point utc)
+{
+    return (julian_date(utc) - kJ2000) * kSecondsPerDay + kLeapSeconds + kTtMinusTai;
+}
+
+double julian_date_tt(const std::chrono::system_clock::time_point utc)
+{
+    return julian_date(utc) + (kLeapSeconds + kTtMinusTai) / kSecondsPerDay;
+}
+
 } // namespace astro

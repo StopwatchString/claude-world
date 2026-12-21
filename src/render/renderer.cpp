@@ -3,6 +3,7 @@
 #include "render/math.h"
 #include "render/shaders.h"
 #include "render/sphere_mesh.h"
+#include "render/texture_loader.h"
 
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
@@ -18,8 +19,10 @@ namespace {
 
 constexpr MTL::PixelFormat kColorFormat = MTL::PixelFormatBGRA8Unorm_sRGB;
 constexpr MTL::PixelFormat kDepthFormat = MTL::PixelFormatDepth32Float;
-constexpr uint32_t kLatSteps = 72;  // 2.5 degrees: graticule lines land on vertices
-constexpr uint32_t kLonSteps = 144;
+constexpr uint32_t kLatSteps = 128; // geometry only: surface detail comes from textures
+constexpr uint32_t kLonSteps = 256;
+constexpr float kMoonRadius = 1737.4f / 6371.0f;           // Earth radii
+constexpr float kSunAngularRadius = 0.004654f;             // rad (695,700 km at 1 AU)
 
 /// @brief Writes tightly packed BGRA8 sRGB pixels to a PNG via ImageIO.
 bool write_png(const std::string& path, const std::vector<uint8_t>& bgra, const uint32_t width,
@@ -108,9 +111,13 @@ Renderer& Renderer::operator=(Renderer&& other) noexcept
         m_queue = std::move(other.m_queue);
         m_layer = std::move(other.m_layer);
         m_sky_pipeline = std::move(other.m_sky_pipeline);
-        m_sphere_pipeline = std::move(other.m_sphere_pipeline);
+        m_earth_pipeline = std::move(other.m_earth_pipeline);
+        m_moon_pipeline = std::move(other.m_moon_pipeline);
         m_sky_depth = std::move(other.m_sky_depth);
-        m_sphere_depth = std::move(other.m_sphere_depth);
+        m_solid_depth = std::move(other.m_solid_depth);
+        m_sampler = std::move(other.m_sampler);
+        m_day = std::move(other.m_day);
+        m_night = std::move(other.m_night);
         m_vertices = std::move(other.m_vertices);
         m_indices = std::move(other.m_indices);
         m_depth = std::move(other.m_depth);
@@ -119,7 +126,7 @@ Renderer& Renderer::operator=(Renderer&& other) noexcept
     return *this;
 }
 
-std::optional<Renderer> Renderer::create()
+std::optional<Renderer> Renderer::create(const RendererAssets& assets)
 {
     Renderer r;
     r.m_device = NS::TransferPtr(MTL::CreateSystemDefaultDevice());
@@ -144,11 +151,26 @@ std::optional<Renderer> Renderer::create()
     }
 
     r.m_sky_pipeline = make_pipeline(r.m_device.get(), library.get(), "sky_vs", "sky_fs", true);
-    r.m_sphere_pipeline = make_pipeline(r.m_device.get(), library.get(), "sphere_vs", "sphere_fs", true);
-    if (!r.m_sky_pipeline || !r.m_sphere_pipeline)
+    r.m_earth_pipeline = make_pipeline(r.m_device.get(), library.get(), "sphere_vs", "earth_fs", true);
+    r.m_moon_pipeline = make_pipeline(r.m_device.get(), library.get(), "sphere_vs", "moon_fs", true);
+    if (!r.m_sky_pipeline || !r.m_earth_pipeline || !r.m_moon_pipeline)
         return std::nullopt;
     r.m_sky_depth = make_depth_state(r.m_device.get(), MTL::CompareFunctionAlways, false);
-    r.m_sphere_depth = make_depth_state(r.m_device.get(), MTL::CompareFunctionLess, true);
+    r.m_solid_depth = make_depth_state(r.m_device.get(), MTL::CompareFunctionLess, true);
+
+    NS::SharedPtr<MTL::SamplerDescriptor> sampler = NS::TransferPtr(MTL::SamplerDescriptor::alloc()->init());
+    sampler->setMinFilter(MTL::SamplerMinMagFilterLinear);
+    sampler->setMagFilter(MTL::SamplerMinMagFilterLinear);
+    sampler->setMipFilter(MTL::SamplerMipFilterLinear);
+    sampler->setMaxAnisotropy(8);
+    sampler->setSAddressMode(MTL::SamplerAddressModeRepeat);
+    sampler->setTAddressMode(MTL::SamplerAddressModeClampToEdge);
+    r.m_sampler = NS::TransferPtr(r.m_device->newSamplerState(sampler.get()));
+
+    r.m_day = load_texture(r.m_device.get(), r.m_queue.get(), assets.day_texture);
+    r.m_night = load_texture(r.m_device.get(), r.m_queue.get(), assets.night_texture);
+    if (!r.m_day || !r.m_night)
+        return std::nullopt;
 
     const Mesh mesh = build_lat_lon_sphere(kLatSteps, kLonSteps);
     r.m_vertices = NS::TransferPtr(r.m_device->newBuffer(
@@ -217,17 +239,25 @@ void Renderer::encode_scene(MTL::CommandBuffer* cmd, MTL::Texture* color_target,
     ensure_depth(width, height);
 
     const float aspect = static_cast<float>(width) / static_cast<float>(height);
-    const simd_float4x4 proj = math::perspective(params.fov_y_radians, aspect, 0.05f, 100.0f);
-    const simd_float4x4 view =
-        math::look_at(params.camera_pos, simd_make_float3(0.0f, 0.0f, 0.0f), params.camera_up);
+    const simd_float4x4 proj = math::perspective(params.fov_y_radians, aspect, params.near_z, params.far_z);
+    const simd_float4x4 view = math::look_at(params.camera_pos, simd_make_float3(0.0f, 0.0f, 0.0f), params.camera_up);
     const simd_float4x4 view_proj = simd_mul(proj, view);
+    const simd_float3x3 sky = params.sky_from_world;
     const FrameUniforms uniforms{
         .view_proj = view_proj,
         .inv_view_proj = simd_inverse(view_proj),
-        .model = params.planet_model,
+        .sky_from_world = simd_matrix(simd_make_float4(sky.columns[0], 0.0f), simd_make_float4(sky.columns[1], 0.0f),
+                                      simd_make_float4(sky.columns[2], 0.0f), simd_make_float4(0.0f, 0.0f, 0.0f, 1.0f)),
         .sun_dir = simd_make_float4(simd_normalize(params.sun_dir), 0.0f),
+        .moon_pos = simd_make_float4(params.moon_pos, kMoonRadius),
         .camera_pos = simd_make_float4(params.camera_pos, 1.0f),
+        .grid = simd_make_float4(params.grid_on ? 1.0f : 0.0f, params.grid_step_deg, kSunAngularRadius, 0.0f),
     };
+    const ObjectUniforms earth{.model = matrix_identity_float4x4};
+    const simd_float4x4 moon_translate =
+        simd_matrix(simd_make_float4(kMoonRadius, 0.0f, 0.0f, 0.0f), simd_make_float4(0.0f, kMoonRadius, 0.0f, 0.0f),
+                    simd_make_float4(0.0f, 0.0f, kMoonRadius, 0.0f), simd_make_float4(params.moon_pos, 1.0f));
+    const ObjectUniforms moon{.model = moon_translate};
 
     MTL::RenderPassDescriptor* pass = MTL::RenderPassDescriptor::renderPassDescriptor();
     MTL::RenderPassColorAttachmentDescriptor* color = pass->colorAttachments()->object(0);
@@ -247,15 +277,22 @@ void Renderer::encode_scene(MTL::CommandBuffer* cmd, MTL::Texture* color_target,
     enc->setFragmentBytes(&uniforms, sizeof(uniforms), 1);
     enc->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0), NS::UInteger(3));
 
-    enc->setRenderPipelineState(m_sphere_pipeline.get());
-    enc->setDepthStencilState(m_sphere_depth.get());
+    enc->setDepthStencilState(m_solid_depth.get());
     enc->setFrontFacingWinding(MTL::WindingCounterClockwise);
     enc->setCullMode(MTL::CullModeBack);
     enc->setVertexBuffer(m_vertices.get(), 0, 0);
     enc->setVertexBytes(&uniforms, sizeof(uniforms), 1);
-    enc->setFragmentBytes(&uniforms, sizeof(uniforms), 1);
-    enc->drawIndexedPrimitives(MTL::PrimitiveTypeTriangle, m_index_count, MTL::IndexTypeUInt32,
-                               m_indices.get(), 0);
+
+    enc->setRenderPipelineState(m_earth_pipeline.get());
+    enc->setVertexBytes(&earth, sizeof(earth), 2);
+    enc->setFragmentTexture(m_day.get(), 0);
+    enc->setFragmentTexture(m_night.get(), 1);
+    enc->setFragmentSamplerState(m_sampler.get(), 0);
+    enc->drawIndexedPrimitives(MTL::PrimitiveTypeTriangle, m_index_count, MTL::IndexTypeUInt32, m_indices.get(), 0);
+
+    enc->setRenderPipelineState(m_moon_pipeline.get());
+    enc->setVertexBytes(&moon, sizeof(moon), 2);
+    enc->drawIndexedPrimitives(MTL::PrimitiveTypeTriangle, m_index_count, MTL::IndexTypeUInt32, m_indices.get(), 0);
 
     enc->endEncoding();
 }

@@ -1,0 +1,31 @@
+#!/bin/sh
+# Downloads the large data files into assets/ (not committed to git).
+#   - JPL DE440s planetary ephemeris (Sun/Moon/Earth positions, 1849-2150)
+#   - NASA Blue Marble Next Generation, one image per month (day surface)
+#   - NASA Black Marble 2016 (city lights for the night side)
+# Re-running skips files that are already present.
+set -eu
+cd "$(dirname "$0")/.."
+mkdir -p assets
+
+fetch() { # url dest
+    if [ -s "$2" ]; then
+        echo "have  $2"
+        return
+    fi
+    echo "fetch $2"
+    curl -fL --retry 3 -o "$2.part" "$1"
+    mv "$2.part" "$2"
+}
+
+fetch https://ssd.jpl.nasa.gov/ftp/eph/planets/bsp/de440s.bsp assets/de440s.bsp
+
+BMNG=https://assets.science.nasa.gov/content/dam/science/esd/eo/images/bmng/bmng-topography-bathymetry
+i=1
+for month in january february march april may june july august september october november december; do
+    mm=$(printf '%02d' "$i")
+    fetch "$BMNG/$month/world.topo.bathy.2004$mm.3x5400x2700.jpg" "assets/earth_day_$mm.jpg"
+    i=$((i + 1))
+done
+
+fetch https://assets.science.nasa.gov/content/dam/science/esd/eo/images/imagerecords/144000/144898/BlackMarble_2016_01deg.jpg assets/earth_night.jpg

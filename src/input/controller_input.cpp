@@ -12,7 +12,6 @@ namespace {
 
 constexpr float kReconnectSeconds = 3.0f;
 constexpr float kStickDeadzone = 0.12f;
-constexpr float kStickMaxDegPerSec = 180.0f;
 constexpr uint32_t kMinTicksAcrossPad = 10;
 constexpr uint32_t kMaxTicksAcrossPad = 400;
 constexpr float kSensitivityStep = 1.25f;
@@ -60,7 +59,12 @@ ControllerInput& ControllerInput::operator=(ControllerInput&& other) noexcept
 
 FrameInput ControllerInput::update(const float dt_seconds)
 {
-    FrameInput out{.yaw_deg = 0.0f, .pitch_deg = 0.0f, .reset = false};
+    FrameInput out{.stick = simd_make_float2(0.0f, 0.0f),
+                   .pad_steps_x = 0,
+                   .pad_steps_y = 0,
+                   .zoom = 0.0f,
+                   .reset = false,
+                   .toggle_grid = false};
 
     if (!m_controller) {
         m_reconnect_timer -= dt_seconds;
@@ -76,17 +80,13 @@ FrameInput ControllerInput::update(const float dt_seconds)
     sc::State state{};
     static_cast<void>(m_controller->poll(state)); // state is valid even if unchanged
 
-    // Right stick: continuous rotation.
-    const simd_float2 stick = shape_stick(state.rightStick);
-    out.yaw_deg += stick.x * kStickMaxDegPerSec * dt_seconds;
-    out.pitch_deg += stick.y * kStickMaxDegPerSec * dt_seconds;
-
-    // Right trackpad: detents.
+    out.stick = shape_stick(state.rightStick);
+    out.zoom = state.rightTrigger - state.leftTrigger;
     apply_trackpad(state.rightTrackpad, dt_seconds, out);
 
     // Buttons.
-    if (pressed(state.buttons, m_prev_buttons, sc::Button::A))
-        out.reset = true;
+    out.reset = pressed(state.buttons, m_prev_buttons, sc::Button::A);
+    out.toggle_grid = pressed(state.buttons, m_prev_buttons, sc::Button::Y);
     const bool up = pressed(state.buttons, m_prev_buttons, sc::Button::DpadUp);
     const bool down = pressed(state.buttons, m_prev_buttons, sc::Button::DpadDown);
     if (up || down) {
@@ -124,8 +124,8 @@ void ControllerInput::apply_trackpad(const sc::TrackpadState& pad, const float d
     m_pad_accum.x -= steps_x * tick;
     m_pad_accum.y -= steps_y * tick;
 
-    out.yaw_deg += steps_x * kDegreesPerTick;
-    out.pitch_deg += steps_y * kDegreesPerTick;
+    out.pad_steps_x += static_cast<int32_t>(steps_x);
+    out.pad_steps_y += static_cast<int32_t>(steps_y);
 
     const uint32_t ticks = static_cast<uint32_t>(std::fabs(steps_x) + std::fabs(steps_y));
     if (ticks == 0 || !m_controller)
