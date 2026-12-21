@@ -205,7 +205,11 @@ struct SceneUniforms {
     float4x4 sky_from_world; // Earth-fixed -> J2000 celestial rotation
     float4 grid;        // x = mode (0 off, 1 degrees, 2 + minutes/seconds), y = width px, z = height px, w = scale
     float4 misc;        // x = |cam|^2 - kBottom^2 (precise), y = night light gain
-    float4 terrain;     // x = height exaggeration (0 = sea-level sphere), y = top of terrain (km)
+    float4 terrain;     // x = height exaggeration (0 = sea-level sphere), y = top of terrain (km), z = craters
+    float4 light_dir;   // the Sun; w = 2: always-day (each point lit by a sun 50 deg up in its NW, no disc)
+    float4 aim;         // crosshair: xy pixels, z = 1 when detached from the centre
+    float4 horse;       // North Pole horse: xyz base relative to the camera (km), w = scale (0 = none)
+    float4 horse_spin; // xyz = axis * angle, w = char
 };
 
 struct FullscreenOut {
@@ -319,6 +323,72 @@ float terrain_height(texture2d_array<float> tex, sampler s, float3 n, float lod,
     return tex.sample(s, uv, uint(slice), level(max(lod, 0.0))).r * kSnormKm * exaggeration;
 }
 
+// ------------------------------------------------------------ craters
+// Explosion craters are analytic (resolution independent) offsets added to
+// the height field. Each crater is two float4: (centre direction, radius km)
+// and (current depth km, scorch radius km, ground height at centre km, 0).
+// Each pixel first picks the few craters its ray passes near (CraterSet),
+// so the march only evaluates those.
+
+constant int kMaxPixelCraters = 4;
+
+struct CraterSet {
+    constant float4* data;
+    int idx[kMaxPixelCraters];
+    int count;
+};
+
+// Bowl with a raised rim; r = distance / radius. Same profile as the CPU's
+// app::crater_offset_km.
+float crater_profile(float r, float depth)
+{
+    const float bowl = r < 1.0 ? depth * (r * r - 1.0) : 0.0;
+    const float x = (r - 1.0) / 0.35;
+    return bowl + 0.18 * depth * exp(-x * x);
+}
+
+float crater_offset(thread const CraterSet& cs, float3 n)
+{
+    float h = 0.0;
+    for (int k = 0; k < cs.count; ++k) {
+        const float4 a = cs.data[cs.idx[k] * 2];
+        const float4 b = cs.data[cs.idx[k] * 2 + 1];
+        const float r = length(n - a.xyz) * kBottom / a.w;
+        if (r < 2.5)
+            h += crater_profile(r, b.x);
+    }
+    return h;
+}
+
+// Ground height (km): terrain plus craters, never below the sea surface.
+float ground_height(texture2d_array<float> tex, sampler s, float3 n, float lod, float exaggeration,
+                    thread const CraterSet& cs)
+{
+    // Relief off (exaggeration 0) still shows craters, on the sea-level sphere.
+    const float h = exaggeration > 0.0 ? terrain_height(tex, s, n, lod, exaggeration) : 0.0;
+    return cs.count > 0 ? max(h + crater_offset(cs, n), 0.0) : h;
+}
+
+// Picks the craters whose bounding sphere the ray (ro, rd) passes through.
+CraterSet craters_for_ray(constant float4* data, int total, float3 ro, float3 rd)
+{
+    CraterSet cs;
+    cs.data = data;
+    cs.count = 0;
+    for (int k = 0; k < total && cs.count < kMaxPixelCraters; ++k) {
+        const float4 a = data[k * 2];
+        const float4 b = data[k * 2 + 1];
+        const float3 centre = a.xyz * (kBottom + b.z);
+        const float radius = 2.5 * a.w + b.x;
+        const float3 oc = ro - centre;
+        const float bq = dot(oc, rd);
+        const float cq = dot(oc, oc) - radius * radius;
+        if (cq < 0.0 || (bq < 0.0 && bq * bq > cq))
+            cs.idx[cs.count++] = k;
+    }
+    return cs;
+}
+
 struct TerrainHit {
     float t; // distance along the ray, -1 if the ray misses the ground
     float h; // ground height at the hit (km)
@@ -331,8 +401,11 @@ struct TerrainHit {
 // Steps are a fraction of the height above the ground (safe for slopes up
 // to ~1:1 at 1x), never shorter than half a pixel's footprint; the march
 // stops once it is below the ground and bisects back to the surface.
+// kCraters = false compiles out the crater terms (most pixels).
+template <bool kCraters>
 TerrainHit march_terrain(float3 ro, float3 rd, float c, float t_sea, float shell, float exaggeration,
-                         float pix_angle, texture2d_array<float> tex, texture2d<float> coarse, sampler s)
+                         float pix_angle, texture2d_array<float> tex, texture2d<float> coarse, sampler s,
+                         thread const CraterSet& cs)
 {
     TerrainHit out;
     out.t = t_sea;
@@ -364,7 +437,7 @@ TerrainHit march_terrain(float3 ro, float3 rd, float c, float t_sea, float shell
         const float foot = max(t * pix_angle, 1e-4);
         const float lod = log2(foot / texel_km);
         const float3 n = normalize(ro + rd * t);
-        const float d = alt - terrain_height(tex, s, n, lod, exaggeration);
+        const float d = alt - (kCraters ? ground_height(tex, s, n, lod, exaggeration, cs) : terrain_height(tex, s, n, lod, exaggeration));
         if (d <= 0.0) {
             hit = true; // crossed into the ground: refine below
             break;
@@ -377,13 +450,15 @@ TerrainHit march_terrain(float3 ro, float3 rd, float c, float t_sea, float shell
         const float lon = atan2(n.y, n.x);
         const uint2 cell = uint2(clamp(int((lon / kPi * 0.5 + 0.5) * 360.0), 0, 359),
                                  clamp(int((0.5 - lat / kPi) * 180.0), 0, 179));
-        const float2 bound = coarse.read(cell).xy;
+        float2 bound = coarse.read(cell).xy * exaggeration;
+        if (kCraters)
+            bound = float2(1e9, max(bound.y, 1.5)); // crater walls and rims: slope bound only
         const float cell_km = 0.9 * (kPi / 180.0) * kBottom * max(cos(lat), 0.02);
         const float vert = dot(rd, n);
         const float descent = max(-vert, 0.0);
         const float horiz = sqrt(max(1.0 - vert * vert, 0.0));
-        float skip = min(0.9 * d / max(descent + bound.y * exaggeration * horiz, 1e-3), cell_km);
-        const float clear = alt - bound.x * exaggeration;
+        float skip = min(0.9 * d / max(descent + bound.y * horiz, 1e-3), cell_km);
+        const float clear = alt - bound.x;
         if (clear > 0.0)
             skip = max(skip, min(cell_km, clear / max(descent, 1e-3)));
         t_prev = t;
@@ -407,30 +482,183 @@ TerrainHit march_terrain(float3 ro, float3 rd, float c, float t_sea, float shell
         const float q = c + mid * (2.0 * b + mid);
         const float alt = q / (sqrt(kBottom * kBottom + q) + kBottom);
         const float lod = log2(max(mid * pix_angle, 1e-4) / texel_km);
-        if (alt > terrain_height(tex, s, normalize(ro + rd * mid), lod, exaggeration))
+        if (alt > (kCraters ? ground_height(tex, s, normalize(ro + rd * mid), lod, exaggeration, cs) : terrain_height(tex, s, normalize(ro + rd * mid), lod, exaggeration)))
             lo = mid;
         else
             hi = mid;
     }
     out.t = hi;
     out.lod = log2(max(hi * pix_angle, 1e-4) / texel_km);
-    out.h = terrain_height(tex, s, normalize(ro + rd * hi), out.lod, exaggeration);
+    out.h = kCraters ? ground_height(tex, s, normalize(ro + rd * hi), out.lod, exaggeration, cs)
+                     : terrain_height(tex, s, normalize(ro + rd * hi), out.lod, exaggeration);
     return out;
 }
 
 // Surface normal of the height field at unit direction n (world frame).
-float3 terrain_normal(texture2d_array<float> tex, sampler s, float3 n, float lod, float exaggeration)
+float3 terrain_normal(texture2d_array<float> tex, sampler s, float3 n, float lod, float exaggeration,
+                      thread const CraterSet& cs)
 {
-    const float texel = 2.0 * kPi / (float(tex.get_width()) * float(tex.get_array_size()));
-    const float delta = texel * exp2(max(lod, 0.0)); // radians on the sphere
+    const float texel = 2.0 * kPi / 21600.0; // ETOPO1 spacing (radians)
+    // Terrain slope over at least a texel (finer steps would show the creases
+    // of bilinear filtering at texel edges); crater slope over a pixel.
+    const float delta = max(texel * exp2(max(lod, 0.0)), 5e-7);
     const float3 east = normalize(float3(-n.y, n.x, 0.0) + float3(1e-9, 0.0, 0.0));
     const float3 north = cross(n, east);
-    const float he = terrain_height(tex, s, normalize(n + east * delta), lod, exaggeration);
-    const float hw = terrain_height(tex, s, normalize(n - east * delta), lod, exaggeration);
-    const float hn = terrain_height(tex, s, normalize(n + north * delta), lod, exaggeration);
-    const float hs = terrain_height(tex, s, normalize(n - north * delta), lod, exaggeration);
-    const float span = 2.0 * delta * kBottom; // km
-    return normalize(n - east * ((he - hw) / span) - north * ((hn - hs) / span));
+    float2 grad = float2(0.0);
+    if (exaggeration > 0.0) {
+        const float he = terrain_height(tex, s, normalize(n + east * delta), lod, exaggeration);
+        const float hw = terrain_height(tex, s, normalize(n - east * delta), lod, exaggeration);
+        const float hn = terrain_height(tex, s, normalize(n + north * delta), lod, exaggeration);
+        const float hs = terrain_height(tex, s, normalize(n - north * delta), lod, exaggeration);
+        const float span = 2.0 * delta * kBottom; // km
+        grad = float2(he - hw, hn - hs) / span;
+    }
+    if (cs.count > 0) {
+        const float dc = max(texel * exp2(lod), 5e-7);
+        const float cspan = 2.0 * dc * kBottom;
+        grad += float2(crater_offset(cs, normalize(n + east * dc)) - crater_offset(cs, normalize(n - east * dc)),
+                       crater_offset(cs, normalize(n + north * dc)) - crater_offset(cs, normalize(n - north * dc))) /
+                cspan;
+    }
+    return normalize(n - east * grad.x - north * grad.y);
+}
+
+// ------------------------------------------------------------ the horse
+// A small toy horse standing on the North Pole, as a signed distance field
+// in its own frame (metres; x forward, y left, z up), ray marched only for
+// pixels whose ray passes its bounding sphere.
+
+float sd_capsule(float3 p, float3 a, float3 b, float r)
+{
+    const float3 pa = p - a;
+    const float3 ba = b - a;
+    const float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+    return length(pa - ba * h) - r;
+}
+
+float sd_ellipsoid(float3 p, float3 r)
+{
+    const float k0 = length(p / r);
+    const float k1 = length(p / (r * r));
+    return k0 * (k0 - 1.0) / k1;
+}
+
+float smin(float a, float b, float k)
+{
+    const float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+    return mix(b, a, h) - k * h * (1.0 - h);
+}
+
+// x = distance (m), y = material: 0 coat, 1 mane/tail/hooves, 2 eyes, 3 blaze.
+float2 horse_sdf(float3 p, float time)
+{
+    const float bob = 0.07 * sin(time * 1.7);
+    const float swish = 0.18 * sin(time * 2.3);
+    float coat = sd_ellipsoid(p - float3(0.0, 0.0, 1.3), float3(1.05, 0.42, 0.48));
+    coat = smin(coat, sd_capsule(p, float3(0.75, 0.0, 1.45), float3(1.15, 0.0, 2.15 + bob), 0.21), 0.12);
+    coat = smin(coat, sd_capsule(p, float3(1.15, 0.0, 2.2 + bob), float3(1.62, 0.0, 1.92 + bob), 0.17), 0.08);
+    float hooves = 1e9;
+    for (int i = 0; i < 4; ++i) {
+        const float x = (i & 1) != 0 ? 0.68 : -0.68;
+        const float y = (i & 2) != 0 ? 0.22 : -0.22;
+        coat = smin(coat, sd_capsule(p, float3(x, y, 1.15), float3(x * 1.04, y, 0.12), 0.095), 0.1);
+        hooves = min(hooves, sd_capsule(p, float3(x * 1.04, y, 0.16), float3(x * 1.04, y, 0.05), 0.11));
+    }
+    for (int side = -1; side <= 1; side += 2) {
+        const float y = 0.09 * float(side);
+        coat = min(coat, sd_capsule(p, float3(1.12, y, 2.38 + bob), float3(1.05, y * 1.3, 2.62 + bob), 0.045));
+    }
+    const float mane = sd_capsule(p, float3(0.66, 0.0, 1.8), float3(1.03, 0.0, 2.45 + bob), 0.09);
+    const float tail = sd_capsule(p, float3(-1.0, 0.0, 1.5), float3(-1.32, swish, 0.75), 0.085);
+    const float dark = min(min(mane, tail), hooves);
+    const float eyes = min(length(p - float3(1.34, 0.15, 2.2 + bob)), length(p - float3(1.34, -0.15, 2.2 + bob))) - 0.045;
+    float2 out = float2(coat, (p.x > 1.5 && p.z > 1.85 + bob) ? 3.0 : 0.0);
+    if (dark < out.x)
+        out = float2(dark, 1.0);
+    if (eyes < out.x)
+        out = float2(eyes, 2.0);
+    return out;
+}
+
+// Rotates v by the axis-angle vector `aa` (Rodrigues).
+float3 rotate_aa(float3 v, float3 aa)
+{
+    const float angle = length(aa);
+    if (angle < 1e-6)
+        return v;
+    const float3 k = aa / angle;
+    const float c = cos(angle);
+    return v * c + cross(k, v) * sin(angle) + k * dot(k, v) * (1.0 - c);
+}
+
+// Distance (km) along rd (from the camera) to the horse, or -1. `base`
+// is where the feet would be standing; `spin` tumbles it about its body.
+// Fills `material` and the world-frame normal.
+float trace_horse(float3 rd, float4 horse, float3 spin, float time, float pix_angle, thread float& material,
+                  thread float3& normal)
+{
+    const float s = horse.w;
+    const float3 base = horse.xyz;
+    const float3 pivot = float3(0.0, 0.0, 1.4e-3 * s); // body centre above the feet
+    const float3 centre = base + pivot; // tumbles about here
+    const float radius = 2.4e-3 * s;
+    const float bq = dot(-centre, rd);
+    const float cq = dot(centre, centre) - radius * radius;
+    const float disc = bq * bq - cq;
+    if (disc <= 0.0)
+        return -1.0;
+    const float t0 = max(-bq - sqrt(disc), 0.0);
+    const float t1 = -bq + sqrt(disc);
+    if (t1 <= 0.0 || radius < t0 * pix_angle * 0.5)
+        return -1.0; // behind, or smaller than half a pixel
+    float t = t0;
+    for (int i = 0; i < 96 && t < t1; ++i) {
+        // Horse metres, undoing the tumble about the body centre.
+        const float3 p = (rotate_aa(rd * t - centre, -spin) + pivot) * (1000.0 / s);
+        const float2 h = horse_sdf(p, time);
+        if (h.x < 0.002) {
+            material = h.y;
+            const float e = 0.004;
+            normal = rotate_aa(normalize(float3(horse_sdf(p + float3(e, 0, 0), time).x - horse_sdf(p - float3(e, 0, 0), time).x,
+                                      horse_sdf(p + float3(0, e, 0), time).x - horse_sdf(p - float3(0, e, 0), time).x,
+                                      horse_sdf(p + float3(0, 0, e), time).x - horse_sdf(p - float3(0, 0, e), time).x)), spin);
+            return t;
+        }
+        t += h.x * s * 1e-3;
+    }
+    return -1.0;
+}
+
+// Crosshair: ring with a centre dot and four ticks, `s` = UI scale.
+float reticle_mask(float2 c, float s, float ring_r)
+{
+    const float dist = length(c);
+    const float ring = 1.0 - smoothstep(0.75 * s, 1.75 * s, abs(dist - ring_r * s));
+    const float lo = (ring_r + 4.0) * s;
+    const float hi = (ring_r + 13.0) * s;
+    const float cross_h = (abs(c.y) < 0.9 * s && abs(c.x) > lo && abs(c.x) < hi) ? 1.0 : 0.0;
+    const float cross_v = (abs(c.x) < 0.9 * s && abs(c.y) > lo && abs(c.y) < hi) ? 1.0 : 0.0;
+    const float dot_c = 1.0 - smoothstep(1.2 * s, 2.0 * s, dist);
+    return max(max(ring, dot_c), max(cross_h, cross_v));
+}
+
+// Always-day lighting: a sun 50 degrees up in the north-west of `nd`.
+constant float kAlwaysDayMu = 0.766;
+// The camera's north-west (a fixed direction at the poles).
+float3 sun_heading(float3 camera_up)
+{
+    float3 east = cross(float3(0.0, 0.0, 1.0), camera_up);
+    east = length(east) > 1e-4 ? normalize(east) : float3(0.0, 1.0, 0.0);
+    return normalize(cross(camera_up, east) - east);
+}
+
+// Always-day Sun over the point `nd`: 50 degrees up, toward `heading` laid
+// into the local horizontal (smooth everywhere but the far limb).
+float3 local_sun(float3 nd, float3 heading)
+{
+    const float3 h = heading - nd * dot(heading, nd);
+    const float len = length(h);
+    return normalize(nd * kAlwaysDayMu + (len > 1e-6 ? h / len : float3(0.0)) * 0.643);
 }
 
 float wrap_pi(float a) { return a - 2.0 * kPi * round(a / (2.0 * kPi)); }
@@ -466,6 +694,7 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
                          texture2d_array<float> night_tex [[texture(3)]],
                          texture2d_array<float> height_tex [[texture(4)]],
                          texture2d<float> height_max [[texture(5)]],
+                         constant float4* craters [[buffer(1)]],
                          sampler samp [[sampler(0)]])
 {
     const float2 size = u.grid.yz;
@@ -473,7 +702,9 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
     const float3 rd = normalize(u.cam_forward.xyz + ndc.x * u.cam_right.w * u.cam_right.xyz +
                                 ndc.y * u.cam_up.w * u.cam_up.xyz);
     const float3 ro = u.cam_pos.xyz;
-    const float3 sun = u.sun_dir.xyz;
+    const bool always_day = u.light_dir.w > 1.5;
+    const float3 day_heading = sun_heading(normalize(ro));
+    const float3 sun = always_day ? local_sun(normalize(ro), day_heading) : u.sun_dir.xyz;
     const float exposure = u.cam_forward.w;
 
     // --- what does the ray hit?
@@ -482,9 +713,13 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
     float t_ground = ray_sphere_c(ro, rd, u.misc.x);
     float ground_h = 0.0;
     float ground_lod = 0.0;
-    if (exaggeration > 0.0) {
-        const TerrainHit th = march_terrain(ro, rd, u.misc.x, t_ground, u.terrain.y, exaggeration, pix_angle,
-                                            height_tex, height_max, samp);
+    const CraterSet cs = craters_for_ray(craters, int(u.terrain.z), ro, rd);
+    if (exaggeration > 0.0 || cs.count > 0) {
+        const TerrainHit th =
+            cs.count > 0 ? march_terrain<true>(ro, rd, u.misc.x, t_ground, u.terrain.y, exaggeration, pix_angle,
+                                               height_tex, height_max, samp, cs)
+                         : march_terrain<false>(ro, rd, u.misc.x, t_ground, u.terrain.y, exaggeration, pix_angle,
+                                                height_tex, height_max, samp, cs);
         t_ground = th.t;
         ground_h = th.h;
         ground_lod = th.lod;
@@ -492,12 +727,18 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
     const float3 moon_rel = ro - u.moon_pos.xyz;
     const float t_moon = ray_sphere(moon_rel, rd, u.moon_pos.w);
     const bool hits_ground = t_ground > 0.0;
+    float horse_material = 0.0;
+    float3 horse_normal = float3(0.0, 0.0, 1.0);
+    float t_horse = -1.0;
+    if (u.horse.w > 0.0)
+        t_horse = trace_horse(rd, u.horse, u.horse_spin.xyz, u.horse_spin.w > 0.0 ? 0.0 : u.misc.z, pix_angle, horse_material, horse_normal);
+    const bool hits_horse = t_horse > 0.0 && (!hits_ground || t_horse < t_ground);
 
     // --- beyond the atmosphere: stars (faded by sky brightness later),
     // and the Sun disc or the Moon, which are never faded.
     float3 stars = float3(0.0);
     float3 bodies = float3(0.0);
-    if (!hits_ground) {
+    if (!hits_ground && !hits_horse) {
         if (t_moon > 0.0) {
             const float3 p = moon_rel + rd * t_moon;
             const float3 n = normalize(p);
@@ -514,8 +755,9 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
 
             const float angle = acos(clamp(dot(rd, sun), -1.0, 1.0));
             const float px = fwidth(angle);
-            const float disc = 1.0 - smoothstep(u.sun_dir.w - px, u.sun_dir.w + px, angle);
-            bodies = float3(1.0, 0.97, 0.92) * disc * 4000.0;
+            const float angle_sun = acos(clamp(dot(rd, u.sun_dir.xyz), -1.0, 1.0));
+            const float disc = 1.0 - smoothstep(u.sun_dir.w - px, u.sun_dir.w + px, angle_sun);
+            bodies = float3(1.0, 0.97, 0.92) * disc * 4000.0 * (always_day ? 0.0 : 1.0);
         }
     }
 
@@ -537,7 +779,9 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
     } else {
         t_end = ray_sphere(ro, rd, kTop);
     }
-    if (hits_ground)
+    if (hits_horse)
+        t_end = t_horse;
+    else if (hits_ground)
         t_end = t_ground;
     if (t_end > t_start) {
         const float cos_sun = dot(rd, sun);
@@ -555,8 +799,8 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
             t_prev = t;
             const float pr = length(p);
             const Medium m = medium_at(pr);
-            const float mu_s = dot(p / pr, sun);
-            const float shadow = ray_sphere(p, sun, kBottom) > 0.0 ? 0.0 : 1.0;
+            const float mu_s = always_day ? kAlwaysDayMu : dot(p / pr, sun);
+            const float shadow = always_day || ray_sphere(p, sun, kBottom) <= 0.0 ? 1.0 : 0.0;
             const float3 t_sun = sun_transmittance(trans, pr, mu_s);
             const float3 scat = m.rayleigh + m.mie;
             const float3 s_in = shadow * t_sun * (m.rayleigh * ph_r + m.mie * ph_m) +
@@ -577,25 +821,74 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
     float lon = 0.0;
     float2 dlat = float2(0.0);
     float2 dlon = float2(0.0);
-    if (hits_ground) {
+    if (hits_horse) {
+        const float3 hn = horse_normal;
+        const float mu = dot(float3(0.0, 0.0, 1.0), sun);
+        const float3 t_sun = sun_transmittance(trans, kBottom, mu);
+        const float3 sky_light = multiscatter(ms, kBottom, mu) * 2.0 * kPi;
+        const float3 coat = horse_material > 2.5 ? float3(0.85, 0.82, 0.78)
+                            : horse_material > 1.5 ? float3(0.01)
+                            : horse_material > 0.5 ? float3(0.05, 0.035, 0.025)
+                                                   : float3(0.42, 0.2, 0.07);
+        const float3 albedo = mix(coat, float3(0.025, 0.02, 0.018), u.horse_spin.w); // scorched
+        const float lit = saturate(dot(hn, sun)) * smoothstep(-0.02, 0.04, mu);
+        // A faint glow so the horse is findable in the polar night.
+        surface = albedo / kPi * (t_sun * lit + sky_light * 0.3 * (0.5 + 0.5 * hn.z)) +
+                  albedo * 0.02 / exposure;
+    } else if (hits_ground) {
         const float3 p = ro + rd * t_ground;
         const float3 n = normalize(p);
         lat = asin(clamp(n.z, -1.0, 1.0));
         lon = atan2(n.y, n.x);
         dlat = float2(dfdx(lat), dfdy(lat));
         dlon = float2(wrap_pi(dfdx(lon)), wrap_pi(dfdy(lon)));
-        const float3 albedo = sample_equirect(day_tex, samp, lat, lon, dlat, dlon);
+        float3 albedo = sample_equirect(day_tex, samp, lat, lon, dlat, dlon);
+        // The map's last rows near a pole put each longitude on its own
+        // texel (radial wedges up close): blend to the ring average there.
+        if (abs(lat) > kPi / 2.0 - 0.0175) {
+            float3 ring = float3(0.0);
+            const float ring_lat = sign(lat) * (kPi / 2.0 - 0.0175);
+            for (int k = 0; k < 12; ++k)
+                ring += sample_equirect(day_tex, samp, ring_lat, (float(k) / 12.0 - 0.5) * 2.0 * kPi,
+                                        float2(0.002, 0.0), float2(0.0, 0.03)) / 12.0;
+            albedo = mix(albedo, ring, smoothstep(kPi / 2.0 - 0.0175, kPi / 2.0 - 0.006, abs(lat)));
+        }
+        // Craters: charred floor, pale ejecta with rays, ragged scorch edge.
+        for (int k = 0; k < int(u.terrain.z); ++k) {
+            const float4 a = craters[k * 2];
+            const float4 b = craters[k * 2 + 1];
+            const float3 v = n - a.xyz;
+            if (dot(v, v) * kBottom * kBottom > 1.6 * b.y * b.y)
+                continue;
+            const float r = length(v) * kBottom / a.w; // in crater radii
+            float3 e = cross(float3(0.0, 0.0, 1.0), a.xyz);
+            e = length(e) > 1e-6 ? normalize(e) : float3(0.0, 1.0, 0.0);
+            const float ang = atan2(dot(v, cross(a.xyz, e)), dot(v, e));
+            const float rag = 0.5 * sin(7.0 * ang + a.x * 40.0) + 0.3 * sin(13.0 * ang + 1.7) + 0.2 * sin(29.0 * ang + 0.4);
+            const float scorch_r = b.y / a.w * (0.8 + 0.18 * rag);
+            const float burn = 1.0 - smoothstep(0.55 * scorch_r, scorch_r, r);
+            // Uneven rays: a few long streaks over a short blanket.
+            const float streak = sin(5.0 * ang + 11.0 * a.z) * sin(11.0 * ang + 2.0) * sin(17.0 * ang + 7.0 * a.x);
+            const float reach = 1.35 + 0.25 * rag + 1.4 * saturate(streak * 3.0);
+            const float ejecta = smoothstep(0.85, 1.02, r) * (1.0 - smoothstep(0.6 * reach, reach, r)) *
+                                 (0.45 + 0.55 * saturate(0.5 + streak * 2.0));
+            const float floor_char = 1.0 - smoothstep(0.1, 0.8, r);
+            albedo = mix(albedo, float3(0.05, 0.045, 0.04), burn * 0.8);
+            albedo = mix(albedo, float3(0.34, 0.31, 0.27), ejecta * 0.5);
+            albedo = mix(albedo, float3(0.03, 0.026, 0.022), floor_char * 0.6);
+        }
         const float3 lights = sample_equirect(night_tex, samp, lat, lon, dlat, dlon);
-        const float mu_s = dot(n, sun);
+        const float3 gsun = always_day ? local_sun(n, day_heading) : sun;
+        const float mu_s = dot(n, gsun);
         const float3 t_sun = sun_transmittance(trans, kBottom + ground_h, mu_s);
         const float3 sky_light = multiscatter(ms, kBottom + ground_h, mu_s) * 2.0 * kPi; // rough skylight
         // Relief lighting: slopes facing the Sun brighten, away darken. The
         // geometric terminator (mu_s) still decides day and night.
         float sun_term = saturate(mu_s);
         float sky_term = 1.0;
-        if (exaggeration > 0.0) {
-            const float3 tn = terrain_normal(height_tex, samp, n, ground_lod, exaggeration);
-            sun_term = saturate(dot(tn, sun)) * smoothstep(-0.02, 0.04, mu_s);
+        if (exaggeration > 0.0 || cs.count > 0) {
+            const float3 tn = terrain_normal(height_tex, samp, n, ground_lod, exaggeration, cs);
+            sun_term = saturate(dot(tn, gsun)) * smoothstep(-0.02, 0.04, mu_s);
             sky_term = 0.5 + 0.5 * dot(tn, n);
         }
         surface = albedo / kPi * (t_sun * sun_term + sky_light * 0.25 * sky_term);
@@ -607,7 +900,7 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
     color = aces(color * exposure);
 
     // --- lat/long grid (display space, so it stays crisp)
-    if (hits_ground && u.grid.x > 0.5) {
+    if (hits_ground && !hits_horse && u.grid.x > 0.5) {
         const float lat_d = lat * 180.0 / kPi;
         const float lon_d = lon * 180.0 / kPi;
         const float w_lat = abs(dlat.x) + abs(dlat.y);
@@ -637,16 +930,19 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
         color = mix(color, float3(1.0, 0.8, 0.3), major * 0.85);     // equator, prime meridian
     }
 
-    // --- focus reticle at the centre of the view (the orbit pivot)
-    const float2 c = in.position.xy - size * 0.5;
-    const float s = u.grid.w;
-    const float dist = length(c);
-    const float ring = 1.0 - smoothstep(0.75 * s, 1.75 * s, abs(dist - 9.0 * s));
-    const float cross_h = (abs(c.y) < 0.9 * s && abs(c.x) > 13.0 * s && abs(c.x) < 22.0 * s) ? 1.0 : 0.0;
-    const float cross_v = (abs(c.x) < 0.9 * s && abs(c.y) > 13.0 * s && abs(c.y) < 22.0 * s) ? 1.0 : 0.0;
-    const float dot_c = 1.0 - smoothstep(1.2 * s, 2.0 * s, dist);
-    const float reticle = max(max(ring, dot_c), max(cross_h, cross_v));
-    color = mix(color, float3(1.0, 0.35, 0.2), reticle * 0.9);
+    // --- crosshair. Attached: one reticle at the centre (the orbit pivot).
+    // Detached: the crosshair is where it was aimed, and the pivot is a
+    // small dim mark at the centre.
+    const float ui = u.grid.w;
+    if (u.aim.z > 0.5) {
+        const float pivot = reticle_mask(in.position.xy - size * 0.5, ui * 0.6, 6.0);
+        color = mix(color, float3(1.0, 0.75, 0.55), pivot * 0.45);
+        const float aim = reticle_mask(in.position.xy - u.aim.xy, ui, 9.0);
+        color = mix(color, float3(1.0, 0.15, 0.1), aim * 0.95);
+    } else {
+        const float reticle = reticle_mask(in.position.xy - size * 0.5, ui, 9.0);
+        color = mix(color, float3(1.0, 0.35, 0.2), reticle * 0.9);
+    }
 
     return float4(color, 1.0);
 }
@@ -732,6 +1028,33 @@ fragment float4 marker_fs(MarkerOut in [[stage_in]])
         const float2 n0 = normalize(float2(b0.y - tip.y, tip.x - b0.x));
         const float2 n1 = normalize(float2(tip.y - b1.y, b1.x - tip.x));
         d = max(max(dot(q - tip, n0), dot(q - tip, n1)), -0.6 * r - q.x);
+    } else if (shape == 5 || shape == 6) {
+        // Smoke puff (5): a lumpy ball lit from above; geometry.w seeds its
+        // shape. Glow (6): additive light with a hot core (alpha 0 in
+        // premultiplied blending adds), saturating toward white.
+        const float q = length(p) / r;
+        const float a = in.color.a;
+        if (shape == 6) {
+            const float g = (exp(-q * q * 12.0) + 0.3 * exp(-q * q * 4.0)) * (1.0 - smoothstep(0.75, 1.0, q));
+            const float3 c = srgb_to_linear(in.color.rgb);
+            return float4((1.0 - exp(-c * g * in.style.z * 2.0)) * a, 0.0);
+        }
+        const float seed = in.geometry.w;
+        const float th = atan2(p.y, p.x);
+        const float edge = 1.0 + 0.07 * sin(5.0 * th + seed) + 0.04 * sin(9.0 * th + 2.3 * seed) +
+                           0.025 * sin(14.0 * th + 4.1 * seed);
+        const float qe = q / (edge * 0.94);
+        const float soft = 1.0 - smoothstep(0.55, 1.0, qe);
+        if (soft <= 0.0)
+            discard_fragment();
+        // Sphere normal (y down on screen), lumpy texture, light from above.
+        const float3 nrm = float3(p.x / r, -p.y / r, sqrt(saturate(1.0 - qe * qe)));
+        const float2 u = p / r;
+        const float lump = 0.5 + 0.25 * sin(5.3 * u.x + seed) * sin(4.7 * u.y + 1.3 * seed) +
+                           0.12 * sin(8.1 * u.x - 6.3 * u.y + 2.0 * seed) + 0.12 * sin(7.2 * u.x + 8.4 * u.y + 0.7 * seed);
+        const float lit = saturate(dot(normalize(nrm), normalize(float3(-0.3, 0.8, 0.5))));
+        const float shade = 0.55 + 0.55 * lit + 0.12 * (lump - 0.5);
+        return float4(srgb_to_linear(saturate(in.color.rgb * shade)) * soft * a, soft * a);
     } else if (shape == 3) {
         d = length(p) - r;
     } else {

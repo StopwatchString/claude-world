@@ -6,6 +6,7 @@
 #include "astro/sun_moon.h"
 #include "astro/time.h"
 #include "geo/geo.h"
+#include "app/horse.h"
 #include "app/surface_camera.h"
 #include "geo/dms.h"
 #include "geo/elevation.h"
@@ -110,7 +111,7 @@ void test_camera()
 
     // Collision: a near-horizontal tilt at close range would put the camera
     // under the ground; constrain() lowers the tilt to stay above it.
-    const app::Terrain sea{.map = nullptr, .exaggeration = 1.0};
+    const app::Terrain sea{.map = nullptr, .exaggeration = 1.0, .craters = {}};
     const app::SurfaceCamera low = app::constrain(app::SurfaceCamera{
         .focus = {.lat_deg = 10.0, .lon_deg = 20.0}, .heading_deg = 30.0, .tilt_deg = 89.0, .range_km = 0.1,
         .focus_ground_km = 0.0}, sea);
@@ -204,14 +205,14 @@ void test_terrain()
 
     // On a 3 km plateau the focus sits on the ground and the camera stays
     // above it, even looking along the ground from 100 m.
-    const app::Terrain plateau{.map = &*map, .exaggeration = 1.0};
+    const app::Terrain plateau{.map = &*map, .exaggeration = 1.0, .craters = {}};
     const app::SurfaceCamera cam = app::constrain(
         app::SurfaceCamera{.focus = {.lat_deg = 60.0, .lon_deg = -150.0}, .heading_deg = 10.0, .tilt_deg = 89.0,
                            .range_km = 0.1, .focus_ground_km = 0.0},
         plateau);
     expect_near_g("focus on ground", cam.focus_ground_km, 3.0, 1e-9);
     expect_g("above plateau", app::camera_clearance_km(cam, plateau) >= app::kMinCameraAltitudeKm - 1e-9);
-    const app::Terrain doubled{.map = &*map, .exaggeration = 2.0};
+    const app::Terrain doubled{.map = &*map, .exaggeration = 2.0, .craters = {}};
     expect_near_g("exaggeration", app::ground_km(doubled, {.lat_deg = 60.0, .lon_deg = -150.0}), 6.0, 1e-9);
 
     const std::optional<geo::ElevationMap> etopo = geo::ElevationMap::load_etopo1("assets/etopo1_ice_g_i2.bin");
@@ -226,6 +227,63 @@ void test_terrain()
     expect_g("max", etopo->max_height_m() > 8000);
 }
 
+void test_craters()
+{
+    // A crater on a 3 km plateau: bowl bottom = 3 km - depth, rim raised,
+    // and a downward ray from above lands in the bowl.
+    std::vector<int16_t> samples(8 * 5, 3000);
+    const std::optional<geo::ElevationMap> map = geo::ElevationMap::from_samples(8, 5, samples);
+    if (!map)
+        return;
+    const geo::LatLon at{.lat_deg = 45.0, .lon_deg = -135.0};
+    const app::Crater crater{.dir = geo::to_unit_vector(at), .radius_km = 0.5, .depth_km = 0.15, .scorch_km = 1.0,
+                             .created_s = 0.0, .grow_s = 0.0};
+    app::EditTimeline timeline{.edits = {}, .applied = 0};
+    app::push_edit(timeline, crater);
+    const app::Terrain t{.map = &*map, .exaggeration = 1.0, .craters = app::applied_edits(timeline)};
+    expect_near_g("crater floor", app::ground_km(t, at), 3.0 - 0.15 + 0.18 * 0.15 * std::exp(-1.0 / (0.35 * 0.35)),
+                  1e-6);
+    const simd_double3 up = geo::to_unit_vector(at);
+    const simd_double3 east = simd_normalize(simd_cross(simd_make_double3(0, 0, 1), up));
+    const simd_double3 rim_dir = simd_normalize(up * app::kEarthRadiusKm + east * 0.5);
+    expect_g("rim raised", app::ground_km(t, geo::from_vector(rim_dir)) > 3.0 + 0.02);
+
+    const std::optional<simd_double3> hit = app::raycast_ground(t, up * (app::kEarthRadiusKm + 10.0), -up);
+    expect_g("ray hits", hit.has_value());
+    if (hit)
+        expect_near_g("ray in bowl", simd_length(*hit) - app::kEarthRadiusKm, app::ground_km(t, at), 1e-6);
+    expect_g("ray misses", !app::raycast_ground(t, up * (app::kEarthRadiusKm + 10.0), up).has_value());
+
+    // Undo/redo, and a new edit after undo drops the redo branch.
+    app::push_edit(timeline, crater);
+    expect_g("two edits", timeline.applied == 2);
+    expect_g("undo", app::step_timeline(timeline, -1) == -1 && timeline.applied == 1);
+    expect_g("undo clamps", app::step_timeline(timeline, -5) == -1 && timeline.applied == 0);
+    expect_g("redo", app::step_timeline(timeline, 1) == 1 && timeline.applied == 1);
+    app::push_edit(timeline, crater);
+    expect_g("branch dropped", timeline.edits.size() == 2 && app::step_timeline(timeline, 1) == 0);
+}
+
+void test_horse()
+{
+    // Untouched: standing on the pole. A charge right under it: airborne,
+    // then on its back. Undo: standing again.
+    app::EditTimeline timeline{.edits = {}, .applied = 0};
+    app::Terrain sea{.map = nullptr, .exaggeration = 1.0, .craters = {}};
+    const app::HorseState calm = app::horse_state(sea, 10.0, 1.0);
+    expect_g("horse alive", calm.alive && std::abs(simd_length(calm.position) - app::kEarthRadiusKm) < 1e-9);
+    app::push_edit(timeline, app::Crater{.dir = simd_make_double3(0.0, 0.0, 1.0), .radius_km = 0.015,
+                                         .depth_km = 0.003, .scorch_km = 0.05, .created_s = 0.0, .grow_s = 0.0});
+    sea.craters = app::applied_edits(timeline);
+    const app::HorseState flying = app::horse_state(sea, 1.0, 1.0);
+    expect_g("horse flung", !flying.alive && simd_length(flying.position) - app::kEarthRadiusKm > 0.005);
+    const app::HorseState landed = app::horse_state(sea, 60.0, 1.0);
+    expect_near_g("horse on its back", simd_length(landed.spin), 3.14159265358979, 1e-6);
+    static_cast<void>(app::step_timeline(timeline, -1));
+    sea.craters = app::applied_edits(timeline);
+    expect_g("undo saves the horse", app::horse_state(sea, 60.0, 1.0).alive);
+}
+
 int main()
 {
     test_geo();
@@ -233,6 +291,8 @@ int main()
     test_dms();
     test_camera();
     test_terrain();
+    test_craters();
+    test_horse();
     test_ephemeris();
     if (g_failures == 0)
         std::cout << "all tests passed\n";

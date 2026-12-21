@@ -7,6 +7,7 @@
 #include <ImageIO/ImageIO.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <format>
 #include <iostream>
@@ -362,6 +363,10 @@ void Renderer::encode(MTL::CommandBuffer* cmd, MTL::Texture* color_target, const
 
     const simd_float3x3 sky = params.sky_from_world;
     const float exaggeration = m_height ? std::max(params.terrain_exaggeration, 0.0f) : 0.0f;
+    const uint32_t crater_count =
+        static_cast<uint32_t>(std::min<size_t>(params.craters.size() / 2, kMaxGpuCraters));
+    std::array<simd_float4, 2 * kMaxGpuCraters> crater_data{};
+    std::copy_n(params.craters.begin(), crater_count * 2, crater_data.begin());
     const SceneUniforms u{
         .cam_pos = simd_make_float4(to_float(params.camera_pos), static_cast<float>(altitude)),
         .cam_right = simd_make_float4(to_float(right), tan_y * aspect),
@@ -377,8 +382,16 @@ void Renderer::encode(MTL::CommandBuffer* cmd, MTL::Texture* color_target, const
                                  static_cast<float>(width), static_cast<float>(height), ui_scale),
         // |cam|^2 - R^2 = h (2R + h), exact even when h is tiny.
         .misc = simd_make_float4(static_cast<float>(altitude * (2.0 * kEarthRadiusKm + altitude)), kNightLightGain,
-                                 0.0f, 0.0f),
-        .terrain = simd_make_float4(exaggeration, m_max_height_km * exaggeration + 0.05f, 0.0f, 0.0f),
+                                 params.time_seconds, 0.0f),
+        .terrain = simd_make_float4(exaggeration, m_max_height_km * exaggeration + 0.05f + params.crater_rim_km,
+                                    static_cast<float>(crater_count), 0.0f),
+        .light_dir = simd_make_float4(simd_normalize(params.sun_dir), params.always_day ? 2.0f : 1.0f),
+        .aim = simd_make_float4((params.aim_ndc.x * 0.5f + 0.5f) * static_cast<float>(width),
+                                (0.5f - params.aim_ndc.y * 0.5f) * static_cast<float>(height),
+                                params.aim_detached ? 1.0f : 0.0f, 0.0f),
+        // Relative to the camera in double: the horse is metres across.
+        .horse = simd_make_float4(to_float(params.horse_pos - params.camera_pos), params.horse_scale),
+        .horse_spin = simd_make_float4(params.horse_spin, params.horse_char),
     };
 
     MTL::RenderPassDescriptor* pass = MTL::RenderPassDescriptor::renderPassDescriptor();
@@ -390,6 +403,7 @@ void Renderer::encode(MTL::CommandBuffer* cmd, MTL::Texture* color_target, const
     MTL::RenderCommandEncoder* enc = cmd->renderCommandEncoder(pass);
     enc->setRenderPipelineState(m_scene_pipeline.get());
     enc->setFragmentBytes(&u, sizeof(u), 0);
+    enc->setFragmentBytes(crater_data.data(), sizeof(simd_float4) * 2 * std::max<uint32_t>(crater_count, 1), 1);
     enc->setFragmentTexture(m_transmittance.get(), 0);
     enc->setFragmentTexture(m_multiscatter.get(), 1);
     enc->setFragmentTexture(m_day.get(), 2);

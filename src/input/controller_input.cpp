@@ -18,6 +18,7 @@ constexpr float kSensitivityStep = 1.25f;
 constexpr uint16_t kTickOnUs = 250;     ///< one detent pulse
 constexpr uint16_t kMinTickGapUs = 150; ///< keep bursts distinguishable
 constexpr uint16_t kMaxTicksPerFrame = 32;
+constexpr float kEditTick = 0.5f; ///< left pad travel per undo/redo step (4 across the pad)
 
 /// @brief True if `button` went down this frame.
 bool pressed(const uint32_t now, const uint32_t before, const sc::Button button)
@@ -72,7 +73,16 @@ FrameInput ControllerInput::update(const float dt_seconds)
                    .toggle_help = false,
                    .toggle_sky_markers = false,
                    .toggle_grid_labels = false,
-                   .cycle_terrain = false};
+                   .cycle_terrain = false,
+                   .fire_charge = false,
+                   .fire_nuke = false,
+                   .aim_held = false,
+                   .aim_pad_touched = false,
+                   .aim_pad = simd_make_float2(0.0f, 0.0f),
+                   .fly_to_aim = false,
+                   .toggle_always_day = false,
+                   .toggle_north_lock = false,
+                   .edit_steps = 0};
 
     if (!m_controller) {
         m_reconnect_timer -= dt_seconds;
@@ -91,10 +101,23 @@ FrameInput ControllerInput::update(const float dt_seconds)
     out.stick = shape_stick(state.rightStick);
     out.left_stick = shape_stick(state.leftStick);
     out.zoom = state.rightTrigger - state.leftTrigger;
-    const simd_int2 orbit = track_pad(state.rightTrackpad, sc::Pad::Right, dt_seconds, m_right_pad);
-    out.pad_steps_x = orbit.x;
-    out.pad_steps_y = orbit.y;
-    out.time_steps = track_pad(state.leftTrackpad, sc::Pad::Left, dt_seconds, m_left_pad).x;
+    const float tick = tick_length();
+    out.aim_held = (state.buttons & sc::buttonBit(sc::Button::L4)) != 0;
+    if (out.aim_held) {
+        // Aiming: the right pad is an absolute pointer, not detents.
+        out.aim_pad_touched = state.rightTrackpad.touched;
+        out.aim_pad = simd_make_float2(state.rightTrackpad.pos.x, state.rightTrackpad.pos.y);
+        m_right_pad.was_touched = false;
+    } else {
+        const simd_int2 orbit =
+            track_pad(state.rightTrackpad, sc::Pad::Right, dt_seconds, m_right_pad, simd_make_float2(tick, tick));
+        out.pad_steps_x = orbit.x;
+        out.pad_steps_y = orbit.y;
+    }
+    const simd_int2 left =
+        track_pad(state.leftTrackpad, sc::Pad::Left, dt_seconds, m_left_pad, simd_make_float2(tick, kEditTick));
+    out.time_steps = left.x;
+    out.edit_steps = left.y;
 
     // Buttons.
     out.reset = pressed(state.buttons, m_prev_buttons, sc::Button::A);
@@ -109,6 +132,11 @@ FrameInput ControllerInput::update(const float dt_seconds)
     out.toggle_sky_markers = pressed(state.buttons, m_prev_buttons, sc::Button::LeftShoulder);
     out.toggle_grid_labels = pressed(state.buttons, m_prev_buttons, sc::Button::RightShoulder);
     out.cycle_terrain = pressed(state.buttons, m_prev_buttons, sc::Button::Select);
+    out.fire_charge = pressed(state.buttons, m_prev_buttons, sc::Button::R4);
+    out.fire_nuke = pressed(state.buttons, m_prev_buttons, sc::Button::R5);
+    out.fly_to_aim = pressed(state.buttons, m_prev_buttons, sc::Button::L5);
+    out.toggle_always_day = pressed(state.buttons, m_prev_buttons, sc::Button::LeftStickClick);
+    out.toggle_north_lock = pressed(state.buttons, m_prev_buttons, sc::Button::RightStickClick);
     const bool up = pressed(state.buttons, m_prev_buttons, sc::Button::DpadUp);
     const bool down = pressed(state.buttons, m_prev_buttons, sc::Button::DpadDown);
     if (up || down) {
@@ -122,7 +150,7 @@ FrameInput ControllerInput::update(const float dt_seconds)
 }
 
 simd_int2 ControllerInput::track_pad(const sc::TrackpadState& pad, const sc::Pad side, const float dt_seconds,
-                                    PadDetents& detents)
+                                    PadDetents& detents, const simd_float2 tick)
 {
     const simd_float2 pos = simd_make_float2(pad.pos.x, pad.pos.y);
     if (!pad.touched) {
@@ -140,11 +168,10 @@ simd_int2 ControllerInput::track_pad(const sc::TrackpadState& pad, const sc::Pad
     detents.accum += pos - detents.last;
     detents.last = pos;
 
-    const float tick = tick_length();
-    const float steps_x = std::trunc(detents.accum.x / tick);
-    const float steps_y = std::trunc(detents.accum.y / tick);
-    detents.accum.x -= steps_x * tick;
-    detents.accum.y -= steps_y * tick;
+    const float steps_x = std::trunc(detents.accum.x / tick.x);
+    const float steps_y = std::trunc(detents.accum.y / tick.y);
+    detents.accum.x -= steps_x * tick.x;
+    detents.accum.y -= steps_y * tick.y;
 
     const uint32_t ticks = static_cast<uint32_t>(std::fabs(steps_x) + std::fabs(steps_y));
     if (ticks != 0 && m_controller) {
@@ -158,6 +185,12 @@ simd_int2 ControllerInput::track_pad(const sc::TrackpadState& pad, const sc::Pad
         static_cast<void>(m_controller->pulse(side, kTickOnUs, gap_us, count));
     }
     return simd_make_int2(static_cast<int32_t>(steps_x), static_cast<int32_t>(steps_y));
+}
+
+void ControllerInput::rumble(const uint16_t on_us, const uint16_t off_us, const uint16_t count)
+{
+    if (m_controller)
+        static_cast<void>(m_controller->pulse(sc::Pad::Both, on_us, off_us, count));
 }
 
 bool ControllerInput::connected() const

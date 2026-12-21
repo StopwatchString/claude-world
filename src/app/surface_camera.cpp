@@ -55,13 +55,6 @@ CameraPose pose(const SurfaceCamera& camera)
     };
 }
 
-double ground_km(const Terrain& terrain, const geo::LatLon& position)
-{
-    if (terrain.map == nullptr || terrain.exaggeration <= 0.0)
-        return 0.0;
-    return terrain.map->height_m(position) * 0.001 * terrain.exaggeration;
-}
-
 double camera_clearance_km(const SurfaceCamera& camera, const Terrain& terrain)
 {
     const simd_double3 position = pose(camera).position;

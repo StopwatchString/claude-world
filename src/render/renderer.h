@@ -28,8 +28,15 @@ struct SceneUniforms {
     simd_float4x4 sky_from_world;
     simd_float4 grid;        ///< x = mode, y = width px, z = height px, w = UI scale
     simd_float4 misc;        ///< x = |cam|^2 - R^2 (km^2, precise), y = night light gain
-    simd_float4 terrain;     ///< x = height exaggeration (0 = sea-level sphere), y = top of terrain (km)
+    simd_float4 terrain;     ///< x = height exaggeration (0 = sea-level sphere), y = top of terrain (km), z = craters
+    simd_float4 light_dir;   ///< the Sun; w = 2 for always-day lighting, else 1
+    simd_float4 aim;         ///< crosshair xy (pixels), z = 1 when detached from the centre
+    simd_float4 horse;       ///< horse base relative to the camera (km), w = scale (0 = none)
+    simd_float4 horse_spin;  ///< xyz = rotation axis * angle (radians), w = char 0..1
 };
+
+/// @brief Most craters sent to the GPU per frame (the visible ones).
+constexpr uint32_t kMaxGpuCraters = 32;
 
 /// @brief Grid display mode.
 enum class GridMode : int8_t {
@@ -66,6 +73,19 @@ struct FrameParams {
     GridMode grid;
     float exposure;
     float terrain_exaggeration; ///< 0 draws the Earth as a sea-level sphere
+    bool always_day;            ///< light every point from a fixed local sun; no night, no Sun disc
+    simd_float2 aim_ndc;        ///< crosshair position, -1..1 (y up)
+    bool aim_detached;
+    /// Craters, two float4 each: (centre unit direction, radius km) and
+    /// (depth km, scorch radius km, ground height at the centre km, 0).
+    /// At most kMaxGpuCraters.
+    std::vector<simd_float4> craters;
+    float crater_rim_km;        ///< highest crater rim, added to the top of the terrain
+    simd_double3 horse_pos;     ///< world position of the horse's feet (km)
+    float horse_scale;          ///< 0 hides the horse
+    simd_float3 horse_spin;     ///< rotation axis * angle (radians), world frame
+    float horse_char;           ///< 0 pristine .. 1 burnt
+    float time_seconds;         ///< animation clock
 };
 
 /// @brief A CPU-side RGBA8 image, premultiplied alpha, sRGB, top row first.
@@ -96,6 +116,8 @@ enum class MarkerShape : int8_t {
     Dashed, ///< dashed circle outline (e.g. a body hidden behind the Earth)
     Dot,    ///< filled circle
     Arrow,  ///< filled triangle pointing along `angle`
+    Puff,   ///< soft smoke disc, lit from above
+    Glow,   ///< additive radial glow; style.z = intensity
     Size,
 };
 
@@ -108,6 +130,8 @@ constexpr std::string_view enum_to_string(const MarkerShape shape)
     case MarkerShape::Dashed: return "dashed";
     case MarkerShape::Dot: return "dot";
     case MarkerShape::Arrow: return "arrow";
+    case MarkerShape::Puff: return "puff";
+    case MarkerShape::Glow: return "glow";
     case MarkerShape::Size: break;
     }
     return "size";
@@ -129,7 +153,7 @@ constexpr std::optional<E> string_to_enum(const std::string_view s)
 struct MarkerQuad {
     simd_float4 geometry; ///< centre x, y (pixels), radius (pixels), angle (rad, screen-space, y down)
     simd_float4 color;    ///< sRGB, straight alpha
-    simd_float4 style;    ///< x = MarkerShape, y = line width (pixels)
+    simd_float4 style;    ///< x = MarkerShape, y = line width (pixels), z = glow intensity
 };
 
 /// @brief Screen-space annotations drawn over the scene each frame.

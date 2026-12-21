@@ -60,13 +60,8 @@ Basis basis(const render::FrameParams& frame, const Viewport& viewport)
     };
 }
 
-/// @brief A projected point: pixels (y down), and whether it was in front of
-///        the camera. Points behind keep their true sideways direction from
-///        the screen centre (not mirrored), which edge arrows rely on.
-struct ScreenPoint {
-    simd_float2 px;
-    bool in_front;
-};
+// to_screen(): points behind the camera keep their true sideways direction
+// from the screen centre (not mirrored), which edge arrows rely on.
 
 ScreenPoint to_screen(const Basis& b, const Viewport& viewport, const simd_double3 d)
 {
@@ -358,6 +353,18 @@ void add_axis_labels(Builder& builder, const Basis& b, const Viewport& viewport,
 
 } // namespace
 
+ScreenPoint project_point(const render::FrameParams& frame, const Viewport& viewport, const simd_double3 world)
+{
+    const Basis b = basis(frame, viewport);
+    return to_screen(b, viewport, world - b.position);
+}
+
+double pixels_per_km(const render::FrameParams& frame, const Viewport& viewport, const double distance_km)
+{
+    const double tan_y = std::tan(static_cast<double>(frame.fov_y_radians) * 0.5);
+    return static_cast<double>(viewport.height) * 0.5 / (tan_y * std::max(distance_km, 1e-6));
+}
+
 std::vector<double> grid_ladder(const render::GridMode mode)
 {
     std::vector<double> ladder;
@@ -397,6 +404,19 @@ render::Annotations build_annotations(const render::FrameParams& frame, const Vi
                  kMoonRadiusKm / simd_length(to_moon), "Moon", kMoonColor);
         add_overhead(builder, b, viewport, atlas, settings.terrain, sun, "Sun overhead", kSunColor);
         add_overhead(builder, b, viewport, atlas, settings.terrain, moon, "Moon overhead", kMoonColor);
+        for (const WorldLabel& label : settings.world_labels) {
+            if (!surface_visible(b.position, simd_normalize(label.position) * kEarthRadiusKm))
+                continue;
+            const ScreenPoint sp = to_screen(b, viewport, label.position - b.position);
+            if (!sp.in_front || !on_screen(viewport, sp.px, 0.0f))
+                continue;
+            const float pt = viewport.scale;
+            builder.out.markers.emplace_back(marker(sp.px, 2.5f * pt, 0.0f, label.color, render::MarkerShape::Dot, 0.0f));
+            add_label_near(builder, atlas, viewport, label.text,
+                           {{simd_make_float2(sp.px.x, sp.px.y - 8.0f * pt), simd_make_float2(0.5f, 1.0f)},
+                            {simd_make_float2(sp.px.x + 8.0f * pt, sp.px.y), simd_make_float2(0.0f, 0.5f)}},
+                           label.color);
+        }
     }
 
     const std::vector<double> ladder = grid_ladder(frame.grid);

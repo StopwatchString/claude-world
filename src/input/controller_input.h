@@ -29,6 +29,15 @@ struct FrameInput {
     bool toggle_sky_markers; ///< left bumper: Sun/Moon highlights
     bool toggle_grid_labels; ///< right bumper: lat/long labels
     bool cycle_terrain;      ///< View button: terrain exaggeration 1x/2x/5x/10x/off
+    bool fire_charge;        ///< R4: demolition charge at the crosshair
+    bool fire_nuke;          ///< R5: tactical nuke at the crosshair
+    bool aim_held;           ///< L4 held: right stick / right pad move the crosshair
+    bool aim_pad_touched;    ///< while aiming: finger on the right pad
+    simd_float2 aim_pad;     ///< while aiming: right pad position, -1..1 (y up)
+    bool fly_to_aim;         ///< L5: move the focus to the crosshair
+    bool toggle_always_day;  ///< left stick click
+    bool toggle_north_lock;  ///< right stick click
+    int32_t edit_steps;      ///< left pad up/down detents: + redo, - undo
 };
 
 /// @brief Detent tracking state for one trackpad.
@@ -48,7 +57,9 @@ struct PadDetents {
 /// across the pad (sensitivity); D-pad left/right: time step size.
 /// A: reset camera; B: live time; X: level view; Y: grid; Menu: help;
 /// left bumper: Sun/Moon highlights; right bumper: grid labels; View:
-/// terrain exaggeration.
+/// terrain exaggeration; R4/R5: charge/nuke; hold L4: aim; L5: fly to the
+/// crosshair; stick clicks: always-day / north lock; left pad up/down:
+/// redo/undo.
 /// If no controller is connected, it retries opening one every few seconds.
 class ControllerInput final {
 public:
@@ -68,6 +79,9 @@ public:
     /// @brief True if a controller is open.
     [[nodiscard]] bool connected() const;
 
+    /// @brief A strong buzz on both pads (explosions).
+    void rumble(uint16_t on_us, uint16_t off_us, uint16_t count);
+
     /// @brief Number of ticks across the full trackpad width (sensitivity).
     [[nodiscard]] uint32_t ticks_across_pad() const;
 
@@ -78,8 +92,9 @@ private:
     /// @brief Converts travel on one trackpad into whole ticks and fires one
     ///        haptic pulse per tick on that pad.
     /// @return Ticks crossed along x and y this frame (signed).
+    /// @param tick Travel per tick along x and y (pad units).
     [[nodiscard]] simd_int2 track_pad(const sc::TrackpadState& pad, sc::Pad side, float dt_seconds,
-                                      PadDetents& detents);
+                                      PadDetents& detents, simd_float2 tick);
 
     std::optional<sc::Controller> m_controller;
     float m_reconnect_timer = 0.0f;

@@ -1,14 +1,13 @@
 #ifndef WORLD_RENDERER_APP_SURFACE_CAMERA_H
 #define WORLD_RENDERER_APP_SURFACE_CAMERA_H
 
-#include "geo/elevation.h"
+#include "app/terrain.h"
 #include "geo/geo.h"
 
 #include <simd/simd.h>
 
 namespace app {
 
-constexpr double kEarthRadiusKm = 6371.0;
 constexpr double kMinRangeKm = 0.02;            ///< 20 m from the focus point
 constexpr double kMaxRangeKm = 800000.0;        ///< past the Moon
 constexpr double kMinCameraAltitudeKm = 0.005;  ///< 5 m: the camera never enters the ground
@@ -28,15 +27,6 @@ struct SurfaceCamera {
     double range_km; ///< camera distance from the focus point
     double focus_ground_km; ///< ground height at the focus (set by constrain())
 };
-
-/// @brief Ground heights the camera collides with and orbits on.
-struct Terrain {
-    const geo::ElevationMap* map; ///< null: the ground is the sea-level sphere
-    double exaggeration;          ///< height multiplier; 0 also means sea level
-};
-
-/// @brief Ground height above sea level (km, exaggerated) at `position`.
-[[nodiscard]] double ground_km(const Terrain& terrain, const geo::LatLon& position);
 
 /// @brief Camera placement in the Earth-fixed world frame (km).
 struct CameraPose {

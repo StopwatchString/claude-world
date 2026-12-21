@@ -24,7 +24,9 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
 - `build/world-renderer [--capture out.png] [--bench] [--utc
   2026-12-21T17:00:00Z] [--view lat lon range_km heading_deg tilt_deg]
   [--grid off|degrees|dms] [--no-help] [--no-labels] [--no-markers]
-  [--terrain 0|1|2|5|10]`. `--capture` renders one 2560x1600
+  [--terrain 0|1|2|5|10] [--always-day] [--aim x y] [--fire charge|nuke]
+  [--blast-age s]`. `--fire` sets one off at the crosshair (`--aim`, NDC)
+  and captures `--blast-age` seconds later. `--capture` renders one 2560x1600
   frame offscreen to a PNG; use it to check visual changes. `--bench` prints
   the average GPU time per frame for that view. `screencapture -x` of the live
   window also works (Ghostty has Screen Recording permission).
@@ -63,13 +65,31 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
   marches the height field with slope-bounded steps, bisects the crossing,
   filters heights exactly (not by hardware) when a sample spans 2+ pixels,
   and lights slopes from the height gradient. `app::Terrain` carries the
-  map and the exaggeration (View button: 1x/2x/5x/10x/off).
+  map, the exaggeration (View button: 1x/2x/5x/10x/off) and the craters.
+- Craters (`src/app/terrain.cpp`, `app::Crater`): analytic bowl + rim
+  offsets on top of the height field, same profile on CPU and GPU; the
+  ground never goes below sea level. They live in an `app::EditTimeline`
+  (undo/redo; a new edit drops the redo tail). The GPU gets the 32 craters
+  nearest the camera; each pixel marches with the ≤ 4 whose bounding sphere
+  its ray passes (a second, crater-free march variant serves other pixels).
+- Explosions (`src/app/blasts.cpp`): effects are analytic in the blast's age
+  (no particle state), drawn as Puff (lit lumpy ball) and Glow (additive)
+  marker quads sorted back to front. Charge: size ~2% of the aim distance.
+  Nuke: fixed ~10 kt look (flash, fireball, stem, rolling cap, base surge,
+  ~40 s), shake arriving at the speed of sound.
+- North Pole horse: an SDF in the scene shader (`trace_horse`). Its state
+  (`src/app/horse.cpp`) derives from the applied craters: a blast that
+  reaches the pole launches it, tumbles it about its body and lands it
+  charred on its back; undo restores it.
+- Always-day (`light_dir.w = 2`): every point is lit by a sun 50° up toward
+  the camera's north-west, laid into the local horizontal; no Sun disc.
 - Camera: `app::SurfaceCamera` = focus lat/lon on the surface, heading (0 =
   north at the top of the screen), tilt (0 = straight down, toward 89 = at the
   horizon) and range (20 m .. 800,000 km). `constrain(camera, terrain)`
   puts the focus on the ground and lowers the tilt so the camera stays ≥ 5 m
   above the ground below it. The focus is always at screen
-  centre (orange reticle).
+  centre (orange reticle); the crosshair can be detached from it (red,
+  `FrameParams::aim_ndc`) to aim explosions.
 - Atmosphere: Hillaire 2020 parameters (Rayleigh, Mie, ozone; 100 km thick).
   Transmittance and multiple-scattering LUTs are built once at startup by
   compute kernels; each pixel ray-marches 32 steps for sky and aerial
@@ -107,6 +127,13 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
   B: back to live time. Crossing a month swaps in that month's Blue Marble.
 - D-pad up/down: trackpad ticks across the pad (sensitivity), x1.25 per press.
 - A: reset the camera. Esc / Cmd-Q / close: quit.
+- R4: demolition charge, R5: tactical nuke, both at the crosshair (rumble).
+- Hold L4: aim. The right stick moves the crosshair, a finger on the right
+  pad points it directly; the camera stays put. L5: fly the focus to the
+  crosshair (re-centres it).
+- Left trackpad down/up: undo/redo craters (one per ~1/4 pad of travel).
+- Left stick click: always-day. Right stick click: north lock (heading 0,
+  left stick x ignored).
 
 ## Roadmap
 
