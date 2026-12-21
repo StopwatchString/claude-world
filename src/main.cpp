@@ -1,10 +1,12 @@
-#include "app/orbit_camera.h"
+#include "app/surface_camera.h"
 #include "app/window.h"
 #include "astro/spk.h"
 #include "astro/sun_moon.h"
+#include "geo/dms.h"
 #include "geo/geo.h"
 #include "input/controller_input.h"
 #include "render/renderer.h"
+#include "ui/text_panel.h"
 
 #include "Foundation/Foundation.hpp"
 
@@ -16,22 +18,27 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
 #include <format>
-#include <iterator>
 #include <iostream>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
 constexpr float kFovYDegrees = 40.0f;
-constexpr double kEarthRadiusKm = 6371.0;
-constexpr double kDefaultAltitude = 2.4;        ///< Earth radii (~15,300 km)
-constexpr double kStickDegPerSec = 90.0;        ///< at the default altitude
-constexpr double kDegreesPerPadTick = 1.0;
-constexpr double kZoomPerSecond = 1.6;          ///< log-scale rate at full trigger
-constexpr double kTitleRefreshSeconds = 0.5;
+constexpr float kExposure = 6.0f;
+constexpr double kDefaultRangeKm = 15300.0;
+constexpr double kPanScreensPerSec = 0.8;   ///< right stick: fraction of the range per second
+constexpr double kHeadingDegPerSec = 90.0;  ///< left stick x
+constexpr double kTiltDegPerSec = 45.0;     ///< left stick y
+constexpr double kZoomPerSecond = 1.6;      ///< log-scale rate at full trigger
+constexpr double kTickGroundFraction = 0.02; ///< one pad detent ~ 2% of the range
+constexpr double kKmPerDegree = 111.195;
+constexpr double kPanelRefreshSeconds = 0.1;
 constexpr std::string_view kEphemerisPath = "assets/de440s.bsp";
 
 /// @brief Time per left-trackpad detent, selected with the D-pad.
@@ -51,9 +58,11 @@ constexpr int32_t kDefaultTimeStep = 1;
 /// @brief Command-line options.
 struct Options {
     std::optional<std::string> capture_path;
+    bool bench;
     std::optional<std::chrono::system_clock::time_point> utc;
-    std::optional<app::OrbitCamera> camera;
-    bool grid;
+    std::optional<app::SurfaceCamera> camera;
+    render::GridMode grid;
+    bool help;
 };
 
 /// @brief Parses "YYYY-MM-DDTHH:MM:SSZ" as UTC.
@@ -68,10 +77,16 @@ std::optional<std::chrono::system_clock::time_point> parse_utc(const std::string
     return std::chrono::system_clock::from_time_t(timegm(&tm));
 }
 
-/// @brief Parses: [--capture out.png] [--utc ISO] [--view lat lon alt_km] [--grid].
+/// @brief Parses: [--capture out.png] [--utc ISO] [--view lat lon range_km heading tilt]
+///        [--grid off|degrees|dms] [--no-help].
 std::optional<Options> parse_options(const int argc, const char* const argv[])
 {
-    Options options{.capture_path = std::nullopt, .utc = std::nullopt, .camera = std::nullopt, .grid = false};
+    Options options{.capture_path = std::nullopt,
+                    .bench = false,
+                    .utc = std::nullopt,
+                    .camera = std::nullopt,
+                    .grid = render::GridMode::Off,
+                    .help = true};
     for (int32_t i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--capture" && i + 1 < argc) {
@@ -80,14 +95,23 @@ std::optional<Options> parse_options(const int argc, const char* const argv[])
             options.utc = parse_utc(argv[++i]);
             if (!options.utc)
                 return std::nullopt;
-        } else if (arg == "--view" && i + 3 < argc) {
-            options.camera = app::OrbitCamera{
-                .over = {.lat_deg = std::strtod(argv[i + 1], nullptr), .lon_deg = std::strtod(argv[i + 2], nullptr)},
-                .altitude = std::strtod(argv[i + 3], nullptr) / kEarthRadiusKm,
+        } else if (arg == "--view" && i + 5 < argc) {
+            options.camera = app::SurfaceCamera{
+                .focus = {.lat_deg = std::strtod(argv[i + 1], nullptr), .lon_deg = std::strtod(argv[i + 2], nullptr)},
+                .heading_deg = std::strtod(argv[i + 4], nullptr),
+                .tilt_deg = std::strtod(argv[i + 5], nullptr),
+                .range_km = std::strtod(argv[i + 3], nullptr),
             };
-            i += 3;
-        } else if (arg == "--grid") {
-            options.grid = true;
+            i += 5;
+        } else if (arg == "--grid" && i + 1 < argc) {
+            const std::optional<render::GridMode> mode = render::string_to_enum(argv[++i]);
+            if (!mode)
+                return std::nullopt;
+            options.grid = *mode;
+        } else if (arg == "--bench") {
+            options.bench = true;
+        } else if (arg == "--no-help") {
+            options.help = false;
         } else {
             return std::nullopt;
         }
@@ -99,40 +123,6 @@ std::optional<Options> parse_options(const int argc, const char* const argv[])
 std::string format_utc(const std::chrono::system_clock::time_point utc)
 {
     return std::format("{:%Y-%m-%d %H:%M:%S} UTC", std::chrono::floor<std::chrono::seconds>(utc));
-}
-
-/// @brief The day texture for the UTC month (Blue Marble is monthly).
-std::string day_texture_for(const std::chrono::system_clock::time_point utc)
-{
-    const std::chrono::year_month_day ymd{std::chrono::floor<std::chrono::days>(utc)};
-    return std::format("assets/earth_day_{:02d}.jpg", static_cast<uint32_t>(ymd.month()));
-}
-
-/// @brief Builds the frame description from the camera and the sky state.
-render::FrameParams make_frame_params(const app::OrbitCamera& camera, const astro::SunMoon& sky, const bool grid)
-{
-    const double distance = 1.0 + camera.altitude;
-    const simd_double3 sun = simd_normalize(sky.sun_km);
-    const simd_double3 moon = sky.moon_km / kEarthRadiusKm;
-    // World -> celestial is the inverse (transpose) of celestial -> world.
-    const simd_double3x3 to_sky = simd_transpose(sky.celestial_to_world);
-    simd_float3x3 sky_from_world;
-    for (int32_t c = 0; c < 3; ++c)
-        sky_from_world.columns[c] = simd_make_float3(static_cast<float>(to_sky.columns[c].x),
-                                                     static_cast<float>(to_sky.columns[c].y),
-                                                     static_cast<float>(to_sky.columns[c].z));
-    return render::FrameParams{
-        .camera_pos = app::position(camera),
-        .camera_up = simd_make_float3(0.0f, 0.0f, 1.0f), // north up
-        .fov_y_radians = static_cast<float>(geo::to_radians(kFovYDegrees)),
-        .near_z = static_cast<float>(std::max(camera.altitude * 0.25, 0.0005)),
-        .far_z = static_cast<float>(distance + 80.0),
-        .sun_dir = simd_make_float3(static_cast<float>(sun.x), static_cast<float>(sun.y), static_cast<float>(sun.z)),
-        .moon_pos = simd_make_float3(static_cast<float>(moon.x), static_cast<float>(moon.y), static_cast<float>(moon.z)),
-        .sky_from_world = sky_from_world,
-        .grid_on = grid,
-        .grid_step_deg = app::grid_step_deg(camera),
-    };
 }
 
 /// @brief Formats an offset from live time, e.g. "live" or "+2d 03:10".
@@ -149,16 +139,143 @@ std::string format_offset(const std::chrono::system_clock::duration offset)
     return std::format("{}{:02d}:{:02d}", sign, minutes / 60, minutes % 60);
 }
 
-/// @brief Builds the window title from live status.
-std::string make_title(const std::chrono::system_clock::time_point utc, const std::chrono::system_clock::duration offset,
-                       const TimeStep& step, const app::OrbitCamera& camera, const input::ControllerInput& input,
-                       const double fps)
+/// @brief Formats a distance with sensible units.
+std::string format_km(const double km)
 {
-    return std::format("World Renderer  |  {} ({}, step {})  |  over {:.1f}, {:.1f}  alt {:.0f} km  |  "
-                       "controller: {}, trackpad {} ticks  |  {:.0f} fps",
-                       format_utc(utc), format_offset(offset), step.label, camera.over.lat_deg, camera.over.lon_deg,
-                       camera.altitude * kEarthRadiusKm, input.connected() ? "connected" : "not found",
-                       input.ticks_across_pad(), fps);
+    if (km < 1.0)
+        return std::format("{:.0f} m", km * 1000.0);
+    if (km < 100.0)
+        return std::format("{:.2f} km", km);
+    return std::format("{:.0f} km", km);
+}
+
+/// @brief The day texture for the UTC month (Blue Marble is monthly),
+///        preferring the 21600x10800 version when it has been downloaded.
+std::string day_texture_for(const std::chrono::system_clock::time_point utc)
+{
+    const std::chrono::year_month_day ymd{std::chrono::floor<std::chrono::days>(utc)};
+    const uint32_t month = static_cast<uint32_t>(ymd.month());
+    const std::string hires = std::format("assets/earth_day_{:02d}_hires.jpg", month);
+    if (std::filesystem::exists(hires))
+        return hires;
+    return std::format("assets/earth_day_{:02d}.jpg", month);
+}
+
+/// @brief Next grid mode in the Y-button cycle.
+render::GridMode next_grid(const render::GridMode mode)
+{
+    switch (mode) {
+    case render::GridMode::Off: return render::GridMode::Degrees;
+    case render::GridMode::Degrees: return render::GridMode::DegreesMinutesSeconds;
+    case render::GridMode::DegreesMinutesSeconds:
+    case render::GridMode::Unset:
+    case render::GridMode::Size: break;
+    }
+    return render::GridMode::Off;
+}
+
+/// @brief Angle per right-trackpad detent at the current zoom.
+double tick_step_deg(const app::SurfaceCamera& camera)
+{
+    return geo::nice_step(camera.range_km * kTickGroundFraction / kKmPerDegree);
+}
+
+/// @brief Builds the frame description from the camera and the sky state.
+render::FrameParams make_frame_params(const app::SurfaceCamera& camera, const astro::SunMoon& sky,
+                                      const render::GridMode grid)
+{
+    const app::CameraPose p = app::pose(camera);
+    const simd_double3 sun = simd_normalize(sky.sun_km);
+    const simd_double3x3 to_sky = simd_transpose(sky.celestial_to_world);
+    simd_float3x3 sky_from_world;
+    for (int32_t c = 0; c < 3; ++c)
+        sky_from_world.columns[c] = simd_make_float3(static_cast<float>(to_sky.columns[c].x),
+                                                     static_cast<float>(to_sky.columns[c].y),
+                                                     static_cast<float>(to_sky.columns[c].z));
+    return render::FrameParams{
+        .camera_pos = p.position,
+        .camera_forward = p.forward,
+        .camera_up = p.up,
+        .fov_y_radians = static_cast<float>(geo::to_radians(kFovYDegrees)),
+        .sun_dir = simd_make_float3(static_cast<float>(sun.x), static_cast<float>(sun.y), static_cast<float>(sun.z)),
+        .moon_pos = simd_make_float3(static_cast<float>(sky.moon_km.x), static_cast<float>(sky.moon_km.y),
+                                     static_cast<float>(sky.moon_km.z)),
+        .sky_from_world = sky_from_world,
+        .grid = grid,
+        .exposure = kExposure,
+    };
+}
+
+/// @brief Everything the on-screen panel shows.
+struct PanelState {
+    std::chrono::system_clock::time_point utc;
+    std::chrono::system_clock::duration offset;
+    std::string_view time_step;
+    app::SurfaceCamera camera;
+    render::GridMode grid;
+    bool connected;
+    uint32_t ticks_across_pad;
+    double fps;
+    geo::LatLon subsolar;
+    geo::LatLon sublunar;
+    bool help;
+};
+
+/// @brief Builds the on-screen panel text.
+std::vector<ui::PanelLine> panel_lines(const PanelState& s)
+{
+    const simd_float3 title = simd_make_float3(1.0f, 0.78f, 0.35f);
+    const simd_float3 text = simd_make_float3(0.92f, 0.94f, 0.97f);
+    const simd_float3 dim = simd_make_float3(0.62f, 0.66f, 0.72f);
+    const app::CameraPose pose = app::pose(s.camera);
+    const std::string_view grid = s.grid == render::GridMode::DegreesMinutesSeconds ? "degrees + minutes + seconds"
+                                                                                    : render::enum_to_string(s.grid);
+    const double tick = tick_step_deg(s.camera);
+
+    std::vector<ui::PanelLine> lines;
+    lines.reserve(32);
+    lines.emplace_back(ui::PanelLine{"WORLD RENDERER", title, true});
+    lines.emplace_back(ui::PanelLine{std::format("Time    {}  ({})", format_utc(s.utc), format_offset(s.offset)), text, false});
+    lines.emplace_back(ui::PanelLine{std::format("Focus   {}  {}", geo::format_dms(s.camera.focus.lat_deg, true),
+                                                 geo::format_dms(s.camera.focus.lon_deg, false)),
+                                     text, false});
+    lines.emplace_back(ui::PanelLine{std::format("Range   {}   camera alt {}", format_km(s.camera.range_km),
+                                                 format_km(pose.altitude_km)),
+                                     text, false});
+    lines.emplace_back(ui::PanelLine{std::format("View    heading {:.0f}°  tilt {:.0f}°", s.camera.heading_deg,
+                                                 s.camera.tilt_deg),
+                                     text, false});
+    lines.emplace_back(ui::PanelLine{std::format("Steps   pad tick {} (≈{})   time {}", geo::format_step(tick),
+                                                 format_km(tick * kKmPerDegree), s.time_step),
+                                     text, false});
+    lines.emplace_back(ui::PanelLine{std::format("Grid    {}   sensitivity {} ticks/pad", grid, s.ticks_across_pad),
+                                     text, false});
+    lines.emplace_back(ui::PanelLine{std::format("Sun ☉   {}  {}", geo::format_dms(s.subsolar.lat_deg, true),
+                                                 geo::format_dms(s.subsolar.lon_deg, false)),
+                                     dim, false});
+    lines.emplace_back(ui::PanelLine{std::format("Moon ☾  {}  {}", geo::format_dms(s.sublunar.lat_deg, true),
+                                                 geo::format_dms(s.sublunar.lon_deg, false)),
+                                     dim, false});
+    lines.emplace_back(ui::PanelLine{std::format("Status  controller {}   {:.0f} fps",
+                                                 s.connected ? "connected" : "not found", s.fps),
+                                     dim, false});
+    if (!s.help) {
+        lines.emplace_back(ui::PanelLine{"Menu ≡  show controls", dim, false});
+        return lines;
+    }
+    lines.emplace_back(ui::PanelLine{"", text, false});
+    lines.emplace_back(ui::PanelLine{"CONTROLS", title, true});
+    lines.emplace_back(ui::PanelLine{"R stick / R pad   pan the focus (pad: 1 tick = 1 step)", text, false});
+    lines.emplace_back(ui::PanelLine{"L stick           orbit focus: ←→ heading, ↑↓ tilt", text, false});
+    lines.emplace_back(ui::PanelLine{"Triggers          zoom: R in, L out", text, false});
+    lines.emplace_back(ui::PanelLine{"L pad ←→          time; D-pad ←→ time step", text, false});
+    lines.emplace_back(ui::PanelLine{"D-pad ↑↓          pad sensitivity", text, false});
+    lines.emplace_back(ui::PanelLine{"Y   grid  off → degrees → + minutes + seconds", text, false});
+    lines.emplace_back(ui::PanelLine{"X   north up, look straight down", text, false});
+    lines.emplace_back(ui::PanelLine{"A   reset view      B   back to live time", text, false});
+    lines.emplace_back(ui::PanelLine{"≡   hide this help  Esc quit", text, false});
+    lines.emplace_back(ui::PanelLine{"Grid colors: degrees white, minutes cyan, seconds pink, 0° gold", dim, false});
+    return lines;
 }
 
 } // namespace
@@ -170,7 +287,7 @@ int main(const int argc, const char* const argv[])
     const std::optional<Options> options = parse_options(argc, argv);
     if (!options) {
         std::cerr << "usage: world-renderer [--capture out.png] [--utc YYYY-MM-DDTHH:MM:SSZ] "
-                     "[--view lat lon alt_km] [--grid]\n";
+                     "[--view lat lon range_km heading_deg tilt_deg] [--grid off|degrees|dms] [--no-help]\n";
         return 2;
     }
 
@@ -184,8 +301,9 @@ int main(const int argc, const char* const argv[])
         return 1;
     }
 
+    std::string day_texture = day_texture_for(start_utc);
     std::optional<render::Renderer> renderer = render::Renderer::create(render::RendererAssets{
-        .day_texture = day_texture_for(start_utc),
+        .day_texture = day_texture,
         .night_texture = "assets/earth_night.jpg",
     });
     if (!renderer)
@@ -193,15 +311,38 @@ int main(const int argc, const char* const argv[])
 
     // Start above the sub-solar longitude so the first view is in daylight.
     const geo::LatLon subsolar = geo::from_vector(sky->sun_km);
-    const app::OrbitCamera initial = options->camera.value_or(
-        app::OrbitCamera{.over = {.lat_deg = 20.0, .lon_deg = subsolar.lon_deg}, .altitude = kDefaultAltitude});
-    const geo::LatLon sublunar = geo::from_vector(sky->moon_km);
-    std::cout << std::format("{}: sun overhead at {:.2f}, {:.2f}; moon overhead at {:.2f}, {:.2f}, {:.0f} km away\n",
-                             format_utc(start_utc), subsolar.lat_deg, subsolar.lon_deg, sublunar.lat_deg,
-                             sublunar.lon_deg, simd_length(sky->moon_km));
+    const app::SurfaceCamera initial = app::constrain(options->camera.value_or(app::SurfaceCamera{
+        .focus = {.lat_deg = 20.0, .lon_deg = subsolar.lon_deg},
+        .heading_deg = 0.0,
+        .tilt_deg = 0.0,
+        .range_km = kDefaultRangeKm,
+    }));
+
+    input::ControllerInput input;
+    PanelState panel{
+        .utc = start_utc,
+        .offset = std::chrono::system_clock::duration::zero(),
+        .time_step = kTimeSteps[kDefaultTimeStep].label,
+        .camera = initial,
+        .grid = options->grid,
+        .connected = false,
+        .ticks_across_pad = input.ticks_across_pad(),
+        .fps = 0.0,
+        .subsolar = subsolar,
+        .sublunar = geo::from_vector(sky->moon_km),
+        .help = options->help,
+    };
+
+    if (options->bench) {
+        const double ms = renderer->benchmark(make_frame_params(initial, *sky, options->grid), 2560, 1600, 120);
+        std::cout << std::format("GPU time at 2560x1600: {:.2f} ms/frame\n", ms);
+        return 0;
+    }
 
     if (options->capture_path) {
-        const bool ok = renderer->capture_png(make_frame_params(initial, *sky, options->grid), 1280, 800,
+        const float scale = 2.0f;
+        renderer->set_overlay(ui::render_panel(panel_lines(panel), scale));
+        const bool ok = renderer->capture_png(make_frame_params(initial, *sky, options->grid), 2560, 1600, scale,
                                               *options->capture_path);
         std::cout << std::format("capture {}: {}\n", *options->capture_path, ok ? "written" : "FAILED");
         return ok ? 0 : 1;
@@ -212,35 +353,53 @@ int main(const int argc, const char* const argv[])
         std::cerr << "main: failed to create window\n";
         return 1;
     }
-    std::cout << "controls: right stick / right trackpad = orbit, triggers = zoom, Y = lat/long grid, "
-                 "left trackpad left/right = time, d-pad left/right = time step, B = live time, "
-                 "d-pad up/down = trackpad sensitivity, A = reset camera, Esc = quit\n"
-              << std::flush;
 
-    input::ControllerInput input;
-    app::OrbitCamera camera = initial;
-    bool grid = options->grid;
+    app::SurfaceCamera camera = initial;
+    render::GridMode grid = options->grid;
+    bool help = options->help;
     // Displayed time = wall clock + offset. --utc and the left trackpad move
     // the offset; B (live) zeroes it. The clock always keeps running.
     std::chrono::system_clock::duration clock_offset = start_utc - std::chrono::system_clock::now();
     int32_t time_step = kDefaultTimeStep;
-    std::string day_texture = day_texture_for(start_utc);
     std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
-    double title_timer = 0.0;
+    double panel_timer = kPanelRefreshSeconds;
+    double fps_timer = 0.0;
     uint32_t frames = 0;
+    double fps = 0.0;
 
     while (!window->should_close()) {
         NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
         window->poll_events();
 
         const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
-        const float dt = std::chrono::duration<float>(now - last).count();
+        const double dt = std::chrono::duration<double>(now - last).count();
         last = now;
-        const input::FrameInput in = input.update(dt);
+
+        const input::FrameInput in = input.update(static_cast<float>(dt));
         time_step = std::clamp(time_step + in.time_scale_change, 0, kTimeStepCount - 1);
         if (in.live_time)
             clock_offset = std::chrono::system_clock::duration::zero();
         clock_offset += kTimeSteps[time_step].size * in.time_steps;
+        if (in.cycle_grid)
+            grid = next_grid(grid);
+        if (in.toggle_help)
+            help = !help;
+
+        // Camera. Grab semantics: pushing right/up moves the ground right/up,
+        // so the focus moves left/down.
+        if (in.reset)
+            camera = initial;
+        if (in.level_view) {
+            camera.heading_deg = 0.0;
+            camera.tilt_deg = 0.0;
+        }
+        const double pan = camera.range_km * kPanScreensPerSec * dt;
+        camera = app::pan_km(camera, -in.stick.x * pan, -in.stick.y * pan);
+        camera = app::step_grid(camera, -in.pad_steps_x, -in.pad_steps_y, tick_step_deg(camera));
+        camera.heading_deg -= in.left_stick.x * kHeadingDegPerSec * dt;
+        camera.tilt_deg += in.left_stick.y * kTiltDegPerSec * dt;
+        camera.range_km *= std::exp(-in.zoom * kZoomPerSecond * dt);
+        camera = app::constrain(camera);
 
         const std::chrono::system_clock::time_point utc = std::chrono::system_clock::now() + clock_offset;
         if (std::optional<astro::SunMoon> current = astro::sun_moon(*ephemeris, utc))
@@ -250,29 +409,36 @@ int main(const int argc, const char* const argv[])
                 day_texture = wanted;
         }
 
-        if (in.reset)
-            camera = initial;
-        if (in.toggle_grid)
-            grid = !grid;
-        // Stick speed scales with altitude so the ground moves at a similar
-        // on-screen rate near and far; trackpad detents stay exactly 1 degree.
-        const double stick_rate = kStickDegPerSec * std::clamp(camera.altitude / kDefaultAltitude, 0.01, 2.0) * dt;
-        // Grab semantics: moving the facing surface right/up moves the camera left/down.
-        const double dlon = -(in.stick.x * stick_rate + in.pad_steps_x * kDegreesPerPadTick);
-        const double dlat = -(in.stick.y * stick_rate + in.pad_steps_y * kDegreesPerPadTick);
-        camera = app::move(camera, dlat, dlon, -in.zoom * kZoomPerSecond * dt);
-
         const app::PixelSize size = window->pixel_size();
-        renderer->draw_frame(make_frame_params(camera, *sky, grid), size.width, size.height);
+        const float scale = window->backing_scale();
 
         ++frames;
-        title_timer += dt;
-        if (title_timer >= kTitleRefreshSeconds) {
-            window->set_title(
-                make_title(utc, clock_offset, kTimeSteps[time_step], camera, input, frames / title_timer));
-            title_timer = 0.0;
+        fps_timer += dt;
+        if (fps_timer >= 0.5) {
+            fps = frames / fps_timer;
             frames = 0;
+            fps_timer = 0.0;
         }
+        panel_timer += dt;
+        if (panel_timer >= kPanelRefreshSeconds) {
+            panel_timer = 0.0;
+            panel = PanelState{
+                .utc = utc,
+                .offset = clock_offset,
+                .time_step = kTimeSteps[time_step].label,
+                .camera = camera,
+                .grid = grid,
+                .connected = input.connected(),
+                .ticks_across_pad = input.ticks_across_pad(),
+                .fps = fps,
+                .subsolar = geo::from_vector(sky->sun_km),
+                .sublunar = geo::from_vector(sky->moon_km),
+                .help = help,
+            };
+            renderer->set_overlay(ui::render_panel(panel_lines(panel), scale));
+        }
+
+        renderer->draw_frame(make_frame_params(camera, *sky, grid), size.width, size.height, scale);
     }
     return 0;
 }

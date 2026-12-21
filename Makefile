@@ -15,7 +15,7 @@ BUILD := build
 INCLUDES := -Isrc -Ithird_party/metal-cpp -I$(SC_DIR)/include
 FRAMEWORKS := -framework Foundation -framework Metal -framework QuartzCore \
 	-framework AppKit -framework IOKit -framework CoreFoundation \
-	-framework CoreGraphics -framework ImageIO -lobjc
+	-framework CoreGraphics -framework ImageIO -framework CoreText -lobjc
 
 SRCS := $(wildcard src/*.cpp src/*/*.cpp)
 OBJS := $(SRCS:src/%.cpp=$(BUILD)/obj/%.o)
@@ -23,7 +23,8 @@ DEPS := $(OBJS:.o=.d)
 SC_LIB := $(SC_DIR)/build/libsc.a
 
 # Code under test: no Metal, AppKit or controller dependencies.
-TEST_SRCS := src/geo/geo.cpp src/astro/time.cpp src/astro/spk.cpp src/astro/frames.cpp src/astro/sun_moon.cpp src/render/sphere_mesh.cpp tests/tests.cpp
+TEST_SRCS := src/geo/geo.cpp src/geo/dms.cpp src/astro/time.cpp src/astro/spk.cpp src/astro/frames.cpp \
+	src/astro/sun_moon.cpp src/app/surface_camera.cpp tests/tests.cpp
 TEST_OBJS := $(TEST_SRCS:%.cpp=$(BUILD)/test-obj/%.o)
 
 .PHONY: all run test clean FORCE

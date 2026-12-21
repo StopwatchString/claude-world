@@ -3,8 +3,14 @@
 namespace render {
 
 // Compiled at runtime with MTL::Device::newLibrary (no offline `metal`
-// compiler needed). Struct layouts must match render/sphere_mesh.h (Vertex)
-// and render/renderer.h (FrameUniforms, ObjectUniforms).
+// compiler needed). Struct layouts must match render/renderer.h.
+//
+// The Earth, Moon and sky are ray traced per pixel (no meshes), so the
+// planet is an exact sphere at every zoom level. The atmosphere follows
+// S. Hillaire, "A Scalable and Production Ready Sky and Atmosphere Rendering
+// Technique" (EGSR 2020): a transmittance LUT, a multiple-scattering LUT,
+// and a per-pixel ray march whose segment to the ground is the aerial
+// perspective (haze) in front of the surface. Units are km.
 std::string_view shader_source()
 {
     return R"MSL(
@@ -13,154 +19,203 @@ using namespace metal;
 
 constant float kPi = 3.14159265358979;
 
-struct Vertex {
-    float4 position; // unit sphere, w = 1
-    float4 color;
-    float2 lat_lon;
-    float2 pad;
+// ------------------------------------------------------------ atmosphere
+
+constant float kBottom = 6371.0;          // ground radius (km)
+constant float kTop = 6471.0;             // top of the atmosphere
+constant float3 kRayleighScat = float3(5.802, 13.558, 33.1) * 1e-3;  // per km
+constant float kRayleighH = 8.0;
+constant float kMieScat = 3.996e-3;
+constant float kMieExt = 4.40e-3;
+constant float kMieH = 1.2;
+constant float kMieG = 0.8;
+constant float3 kOzoneAbs = float3(0.650, 1.881, 0.085) * 1e-3;
+constant float3 kGroundAlbedo = float3(0.3);
+
+struct Medium {
+    float3 rayleigh; // scattering
+    float mie;       // scattering
+    float3 extinction;
 };
 
-struct FrameUniforms {
-    float4x4 view_proj;
-    float4x4 inv_view_proj;
-    float4x4 sky_from_world; // world (Earth-fixed) -> J2000 celestial rotation
-    float4 sun_dir;          // world, normalized
-    float4 moon_pos;         // world, Earth radii; w = Moon radius
-    float4 camera_pos;       // world, Earth radii
-    float4 grid;             // x = on, y = step (deg), z = sun angular radius (rad)
-};
-
-struct ObjectUniforms {
-    float4x4 model;
-};
-
-// ---------------------------------------------------------------- spheres
-
-struct SphereOut {
-    float4 position [[position]];
-    float3 world_pos;
-    float3 normal;    // world space
-    float3 object_n;  // object space (Earth: Earth-fixed lat/lon direction)
-};
-
-vertex SphereOut sphere_vs(uint vid [[vertex_id]],
-                           const device Vertex* vertices [[buffer(0)]],
-                           constant FrameUniforms& u [[buffer(1)]],
-                           constant ObjectUniforms& o [[buffer(2)]])
+Medium medium_at(float r)
 {
-    const float3 p = vertices[vid].position.xyz;
-    const float4 world = o.model * float4(p, 1.0);
-    SphereOut out;
-    out.position = u.view_proj * world;
-    out.world_pos = world.xyz;
-    out.normal = (o.model * float4(p, 0.0)).xyz;
-    out.object_n = p;
-    return out;
+    const float h = max(r - kBottom, 0.0);
+    const float dr = exp(-h / kRayleighH);
+    const float dm = exp(-h / kMieH);
+    const float doz = max(0.0, 1.0 - abs(h - 25.0) / 15.0);
+    Medium m;
+    m.rayleigh = kRayleighScat * dr;
+    m.mie = kMieScat * dm;
+    m.extinction = kRayleighScat * dr + kMieExt * dm + kOzoneAbs * doz;
+    return m;
 }
 
-// Distance (in units of screen pixels) from `value` to the nearest multiple
-// of `step`, using `width` = the value's change per pixel.
-float grid_line(float value, float step, float width)
+// Nearest positive hit of a ray (origin o, unit dir d) with a sphere of
+// radius R at the origin; -1 if none. `c` = |o|^2 - R^2 may be passed in
+// precisely from the CPU (it cancels badly in float near the surface).
+float ray_sphere_c(float3 o, float3 d, float c)
 {
-    const float d = abs(value - step * round(value / step));
-    return 1.0 - smoothstep(0.5, 1.5, d / max(width, 1e-6));
+    const float b = dot(o, d);
+    const float disc = b * b - c;
+    if (disc < 0.0)
+        return -1.0;
+    const float s = sqrt(disc);
+    if (c > 0.0) // outside: near root, written to avoid cancellation
+        return b < 0.0 ? c / (-b + s) : -1.0;
+    return -b + s; // inside: far root
 }
 
-fragment float4 earth_fs(SphereOut in [[stage_in]],
-                         constant FrameUniforms& u [[buffer(1)]],
-                         texture2d<float> day_tex [[texture(0)]],
-                         texture2d<float> night_tex [[texture(1)]],
-                         sampler samp [[sampler(0)]])
+float ray_sphere(float3 o, float3 d, float radius)
 {
-    const float3 n = normalize(in.normal);
-    const float3 e = normalize(in.object_n);
-    const float3 l = u.sun_dir.xyz;
-    const float3 v = normalize(u.camera_pos.xyz - in.world_pos);
+    return ray_sphere_c(o, d, dot(o, o) - radius * radius);
+}
 
-    // Equirectangular lookup by lat/lon. Gradients come from whichever of two
-    // u parameterizations is continuous here, so the +-180 seam does not
-    // pick the smallest mip level.
-    const float lat = asin(clamp(e.z, -1.0, 1.0));
-    const float lon = atan2(e.y, e.x);
-    const float tu = lon / (2.0 * kPi) + 0.5;
-    const float tv = 0.5 - lat / kPi;
-    const float tu2 = fract(tu + 0.5) - 0.5;
-    const float2 dx1 = dfdx(float2(tu, tv)), dy1 = dfdy(float2(tu, tv));
-    const float2 dx2 = dfdx(float2(tu2, tv)), dy2 = dfdy(float2(tu2, tv));
-    const bool use2 = abs(dx2.x) + abs(dy2.x) < abs(dx1.x) + abs(dy1.x);
-    const gradient2d grad = use2 ? gradient2d(dx2, dy2) : gradient2d(dx1, dy1);
-    const float3 albedo = day_tex.sample(samp, float2(tu, tv), grad).rgb;
-    const float3 lights = night_tex.sample(samp, float2(tu, tv), grad).rgb;
+// Transmittance LUT parameterization (Bruneton / Hillaire).
+float2 transmittance_uv(float r, float mu)
+{
+    const float H = sqrt(kTop * kTop - kBottom * kBottom);
+    const float rho = sqrt(max(r * r - kBottom * kBottom, 0.0));
+    const float disc = r * r * (mu * mu - 1.0) + kTop * kTop;
+    const float d = max(0.0, -r * mu + sqrt(max(disc, 0.0)));
+    const float d_min = kTop - r;
+    const float d_max = rho + H;
+    return float2((d - d_min) / (d_max - d_min), rho / H);
+}
 
-    const float ndl = dot(n, l);
-    const float direct = max(ndl, 0.0);
-    const float day = smoothstep(-0.12, 0.08, ndl); // soft twilight band
+void transmittance_r_mu(float2 uv, thread float& r, thread float& mu)
+{
+    const float H = sqrt(kTop * kTop - kBottom * kBottom);
+    const float rho = H * uv.y;
+    r = sqrt(rho * rho + kBottom * kBottom);
+    const float d_min = kTop - r;
+    const float d_max = rho + H;
+    const float d = d_min + uv.x * (d_max - d_min);
+    mu = d == 0.0 ? 1.0 : (H * H - rho * rho - d * d) / (2.0 * r * d);
+    mu = clamp(mu, -1.0, 1.0);
+}
 
-    // Day side: diffuse plus a sun glint on water. Water is told apart by
-    // chromaticity (blue share of the color), which is stable even in the
-    // very dark deep ocean; forests are dark too but green-dominant.
-    const float lum = dot(albedo, float3(0.2126, 0.7152, 0.0722));
-    const float blueness = albedo.b / max(albedo.r + albedo.g + albedo.b, 1e-4);
-    const float water = smoothstep(0.42, 0.52, blueness) * smoothstep(0.35, 0.15, lum);
-    const float glint = pow(max(dot(reflect(-l, n), v), 0.0), 180.0) * water * direct;
-    float3 color = albedo * (direct * 1.3 + 0.015) + float3(1.0, 0.95, 0.85) * glint * 0.3;
+constexpr sampler kLutSampler(filter::linear, address::clamp_to_edge);
 
-    // Night side: city lights (Black Marble), faded out across twilight.
-    color += lights * lights * 1.4 * (1.0 - day);
+float3 sun_transmittance(texture2d<float> lut, float r, float mu)
+{
+    return lut.sample(kLutSampler, transmittance_uv(r, mu)).rgb;
+}
 
-    // Placeholder atmosphere: blue haze toward the limb on the day side.
-    const float limb = pow(1.0 - max(dot(n, v), 0.0), 3.0);
-    color = mix(color, float3(0.30, 0.55, 1.0) * (0.2 + direct), limb * 0.55 * smoothstep(-0.3, 0.3, ndl));
+float3 multiscatter(texture2d<float> lut, float r, float mu_s)
+{
+    const float2 uv = float2(mu_s * 0.5 + 0.5, (r - kBottom) / (kTop - kBottom));
+    return lut.sample(kLutSampler, uv).rgb;
+}
 
-    if (u.grid.x > 0.5) {
-        const float step = u.grid.y;
-        const float lat_d = lat * 180.0 / kPi;
-        float lon_d = lon * 180.0 / kPi;
-        const float lon_shift = fmod(lon_d + 360.0, 360.0);
-        const float lat_w = fwidth(lat_d);
-        const float lon_w = min(fwidth(lon_d), fwidth(lon_shift));
-        const float lines = max(grid_line(lat_d, step, lat_w), grid_line(lon_d, step, lon_w));
-        const float major = max(grid_line(lat_d, 1000.0, lat_w), grid_line(lon_d, 1000.0, lon_w)); // equator, prime meridian
-        color = mix(color, float3(0.85, 0.9, 1.0), lines * 0.45);
-        color = mix(color, float3(1.0, 0.8, 0.3), major * 0.8);
+float rayleigh_phase(float c) { return 3.0 / (16.0 * kPi) * (1.0 + c * c); }
 
-        // Sub-solar (sun overhead) and sub-lunar (moon overhead) markers.
-        const float px = fwidth(e.x) + fwidth(e.y) + fwidth(e.z);
-        const float sun_d = acos(clamp(dot(e, l), -1.0, 1.0));
-        const float moon_d = acos(clamp(dot(e, normalize(u.moon_pos.xyz)), -1.0, 1.0));
-        const float r = 0.02;
-        color = mix(color, float3(1.0, 0.85, 0.2), 1.0 - smoothstep(r - px, r, sun_d));
-        color = mix(color, float3(0.85, 0.9, 1.0), 1.0 - smoothstep(r - px, r, moon_d));
+float mie_phase(float c)
+{
+    // Cornette-Shanks.
+    const float g2 = kMieG * kMieG;
+    const float k = 3.0 / (8.0 * kPi) * (1.0 - g2) / (2.0 + g2);
+    return k * (1.0 + c * c) / pow(1.0 + g2 - 2.0 * kMieG * c, 1.5);
+}
+
+kernel void transmittance_lut(texture2d<float, access::write> out [[texture(0)]],
+                              uint2 gid [[thread_position_in_grid]])
+{
+    const float2 uv = (float2(gid) + 0.5) / float2(out.get_width(), out.get_height());
+    float r, mu;
+    transmittance_r_mu(uv, r, mu);
+    const float3 o = float3(0.0, 0.0, r);
+    const float3 d = float3(sqrt(1.0 - mu * mu), 0.0, mu);
+    const float len = ray_sphere(o, d, kTop);
+    const int kSteps = 40;
+    float3 depth = float3(0.0);
+    for (int i = 0; i < kSteps; ++i) {
+        const float t = (float(i) + 0.5) / kSteps * len;
+        depth += medium_at(length(o + d * t)).extinction * (len / kSteps);
     }
-    return float4(color, 1.0);
+    out.write(float4(exp(-depth), 1.0), gid);
 }
 
-fragment float4 moon_fs(SphereOut in [[stage_in]],
-                        constant FrameUniforms& u [[buffer(1)]])
+// Second-order scattering with an isotropic phase, summed as a geometric
+// series to approximate all higher orders (Hillaire 2020, section 5.5).
+kernel void multiscatter_lut(texture2d<float> trans [[texture(0)]],
+                             texture2d<float, access::write> out [[texture(1)]],
+                             uint2 gid [[thread_position_in_grid]])
 {
-    const float3 n = normalize(in.normal);
-    // The Sun is effectively at infinity, so the same direction lights the
-    // Moon; the lit fraction seen from the camera is the real phase.
-    const float direct = max(dot(n, u.sun_dir.xyz), 0.0);
-    const float3 e = normalize(in.object_n);
-    const float maria = 0.75 + 0.25 * sin(e.x * 7.0 + 1.3) * sin(e.y * 5.0 + 0.4) * sin(e.z * 6.0 + 2.1);
-    return float4(float3(0.55, 0.54, 0.52) * maria * direct + 0.004, 1.0);
+    const float2 uv = (float2(gid) + 0.5) / float2(out.get_width(), out.get_height());
+    const float mu_s = uv.x * 2.0 - 1.0;
+    const float r = kBottom + max(uv.y * (kTop - kBottom), 0.01);
+    const float3 o = float3(0.0, 0.0, r);
+    const float3 sun = float3(sqrt(1.0 - mu_s * mu_s), 0.0, mu_s);
+    const float iso = 1.0 / (4.0 * kPi);
+
+    float3 l2 = float3(0.0);
+    float3 fms = float3(0.0);
+    const int kDirs = 8;
+    const int kSteps = 20;
+    for (int i = 0; i < kDirs; ++i)
+    for (int j = 0; j < kDirs; ++j) {
+        const float cos_t = 1.0 - 2.0 * (float(i) + 0.5) / kDirs;
+        const float sin_t = sqrt(1.0 - cos_t * cos_t);
+        const float phi = 2.0 * kPi * (float(j) + 0.5) / kDirs;
+        const float3 d = float3(sin_t * cos(phi), sin_t * sin(phi), cos_t);
+        const float t_ground = ray_sphere(o, d, kBottom);
+        const float len = t_ground > 0.0 ? t_ground : ray_sphere(o, d, kTop);
+        float3 throughput = float3(1.0);
+        float3 lum = float3(0.0);
+        float3 transfer = float3(0.0);
+        for (int s = 0; s < kSteps; ++s) {
+            const float dt = len / kSteps;
+            const float3 p = o + d * ((float(s) + 0.5) * dt);
+            const float pr = length(p);
+            const Medium m = medium_at(pr);
+            const float3 scat = m.rayleigh + m.mie;
+            const float3 step_t = exp(-m.extinction * dt);
+            const float mu = dot(p / pr, sun);
+            const float shadow = ray_sphere(p, sun, kBottom) > 0.0 ? 0.0 : 1.0;
+            const float3 s_in = shadow * sun_transmittance(trans, pr, mu) * scat * iso;
+            const float3 ext = max(m.extinction, 1e-7);
+            lum += throughput * (s_in - s_in * step_t) / ext;
+            transfer += throughput * (scat - scat * step_t) / ext;
+            throughput *= step_t;
+        }
+        if (t_ground > 0.0) {
+            const float3 p = o + d * t_ground;
+            const float3 n = normalize(p);
+            const float mu = dot(n, sun);
+            lum += throughput * sun_transmittance(trans, kBottom, mu) * saturate(mu) * kGroundAlbedo / kPi;
+        }
+        l2 += lum;
+        fms += transfer;
+    }
+    l2 /= float(kDirs * kDirs);
+    fms /= float(kDirs * kDirs);
+    out.write(float4(l2 / (1.0 - fms), 1.0), gid);
 }
 
-// ---------------------------------------------------------------- sky
+// ------------------------------------------------------------ scene
 
-struct SkyOut {
-    float4 position [[position]];
-    float2 ndc;
+struct SceneUniforms {
+    float4 cam_pos;     // km, Earth-fixed; w = camera altitude (precise)
+    float4 cam_right;   // w = tan(fov_x / 2)
+    float4 cam_up;      // w = tan(fov_y / 2)
+    float4 cam_forward; // w = exposure
+    float4 sun_dir;     // w = sun angular radius (rad)
+    float4 moon_pos;    // km; w = moon radius (km)
+    float4x4 sky_from_world; // Earth-fixed -> J2000 celestial rotation
+    float4 grid;        // x = mode (0 off, 1 degrees, 2 + minutes/seconds), y = width px, z = height px, w = scale
+    float4 misc;        // x = |cam|^2 - kBottom^2 (precise), y = night light gain
 };
 
-// One oversized triangle covering the screen.
-vertex SkyOut sky_vs(uint vid [[vertex_id]])
+struct FullscreenOut {
+    float4 position [[position]];
+};
+
+vertex FullscreenOut fullscreen_vs(uint vid [[vertex_id]])
 {
     const float2 p = float2((vid << 1) & 2, vid & 2) * 2.0 - 1.0;
-    SkyOut out;
+    FullscreenOut out;
     out.position = float4(p, 0.0, 1.0);
-    out.ndc = p;
     return out;
 }
 
@@ -200,28 +255,247 @@ float3 star_layer(float3 dir, float scale, float density)
     return color;
 }
 
-fragment float4 sky_fs(SkyOut in [[stage_in]],
-                       constant FrameUniforms& u [[buffer(1)]])
+// Equirectangular sample from a texture array whose layers are equal
+// west-to-east slices of the map (see texture_loader.h). Gradients come from
+// the lat/lon screen derivatives, with longitude wrapped, so neither the
+// +-180 seam nor slice borders force the smallest mip level.
+float3 sample_equirect(texture2d_array<float> tex, sampler s, float lat, float lon, float2 dlat, float2 dlon)
 {
-    const float4 far_point = u.inv_view_proj * float4(in.ndc, 1.0, 1.0);
-    const float3 dir = normalize(far_point.xyz / far_point.w - u.camera_pos.xyz);
+    const float slices = float(tex.get_array_size());
+    const float u = clamp(lon / (2.0 * kPi) + 0.5, 0.0, 0.999999) * slices;
+    const float v = 0.5 - lat / kPi;
+    const float slice = floor(u);
+    const float2 du = dlon / (2.0 * kPi) * slices;
+    const float2 dv = -dlat / kPi;
+    return tex.sample(s, float2(u - slice, v), uint(slice), gradient2d(float2(du.x, dv.x), float2(du.y, dv.y))).rgb;
+}
 
-    // Stars and the Milky Way are fixed in the celestial (J2000) frame, so
-    // they turn with sidereal time. Procedural for now; a real catalog later.
-    const float3 sky = normalize((u.sky_from_world * float4(dir, 0.0)).xyz);
-    const float3 galactic_pole = float3(-0.8677, -0.1981, 0.4560); // RA 192.86, Dec 27.13
-    const float band = exp(-pow(dot(sky, galactic_pole) * 3.5, 2.0));
-    float3 color = float3(0.004, 0.006, 0.015) + float3(0.025, 0.03, 0.06) * band;
-    color += star_layer(sky, 220.0, 0.035);
-    color += star_layer(sky, 520.0, 0.02 + 0.03 * band) * 0.6;
+float wrap_pi(float a) { return a - 2.0 * kPi * round(a / (2.0 * kPi)); }
 
-    // The Sun: true angular size disc plus glare.
-    const float angle = acos(clamp(dot(dir, u.sun_dir.xyz), -1.0, 1.0));
-    const float px = fwidth(angle);
-    const float disc = 1.0 - smoothstep(u.grid.z - px, u.grid.z + px, angle);
-    const float glare = 0.5 * exp(-angle / 0.03) + 0.12 * exp(-angle / 0.25);
-    color = color * (1.0 - disc) + float3(1.0, 0.97, 0.9) * disc + float3(1.0, 0.85, 0.6) * glare;
+// 1 on a line at multiples of `step` (same units as `value`), 0 elsewhere,
+// antialiased by `width` = value change per pixel.
+float grid_line(float value, float step, float width)
+{
+    const float d = abs(value - step * round(value / step));
+    return 1.0 - smoothstep(0.5, 1.5, d / max(width, 1e-9));
+}
+
+// Line strength for one level of the lat/lon grid, faded in by on-screen spacing.
+float grid_level(float lat_d, float lon_d, float w_lat, float w_lon, float step)
+{
+    const float spacing = step / max(max(w_lat, w_lon), 1e-9); // pixels between lines
+    const float vis = smoothstep(14.0, 48.0, spacing);
+    if (vis <= 0.0)
+        return 0.0;
+    return vis * max(grid_line(lat_d, step, w_lat), grid_line(lon_d, step, w_lon));
+}
+
+float3 aces(float3 x)
+{
+    return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
+}
+
+fragment float4 scene_fs(FullscreenOut in [[stage_in]],
+                         constant SceneUniforms& u [[buffer(0)]],
+                         texture2d<float> trans [[texture(0)]],
+                         texture2d<float> ms [[texture(1)]],
+                         texture2d_array<float> day_tex [[texture(2)]],
+                         texture2d_array<float> night_tex [[texture(3)]],
+                         sampler samp [[sampler(0)]])
+{
+    const float2 size = u.grid.yz;
+    const float2 ndc = float2(in.position.x / size.x * 2.0 - 1.0, 1.0 - in.position.y / size.y * 2.0);
+    const float3 rd = normalize(u.cam_forward.xyz + ndc.x * u.cam_right.w * u.cam_right.xyz +
+                                ndc.y * u.cam_up.w * u.cam_up.xyz);
+    const float3 ro = u.cam_pos.xyz;
+    const float3 sun = u.sun_dir.xyz;
+    const float exposure = u.cam_forward.w;
+
+    // --- what does the ray hit?
+    const float t_ground = ray_sphere_c(ro, rd, u.misc.x);
+    const float3 moon_rel = ro - u.moon_pos.xyz;
+    const float t_moon = ray_sphere(moon_rel, rd, u.moon_pos.w);
+    const bool hits_ground = t_ground > 0.0;
+
+    // --- beyond the atmosphere: stars (faded by sky brightness later),
+    // and the Sun disc or the Moon, which are never faded.
+    float3 stars = float3(0.0);
+    float3 bodies = float3(0.0);
+    if (!hits_ground) {
+        if (t_moon > 0.0) {
+            const float3 p = moon_rel + rd * t_moon;
+            const float3 n = normalize(p);
+            const float maria = 0.75 + 0.25 * sin(n.x * 7.0 + 1.3) * sin(n.y * 5.0 + 0.4) * sin(n.z * 6.0 + 2.1);
+            bodies = float3(0.12) * maria / kPi * saturate(dot(n, sun));
+        } else {
+            const float3 sky = normalize((u.sky_from_world * float4(rd, 0.0)).xyz);
+            const float3 galactic_pole = float3(-0.8677, -0.1981, 0.4560);
+            const float band = exp(-pow(dot(sky, galactic_pole) * 3.5, 2.0));
+            stars = float3(0.004, 0.006, 0.015) + float3(0.025, 0.03, 0.06) * band;
+            stars += star_layer(sky, 220.0, 0.035);
+            stars += star_layer(sky, 520.0, 0.02 + 0.03 * band) * 0.6;
+            stars *= 0.6 / exposure; // display-referred: same look at any exposure
+
+            const float angle = acos(clamp(dot(rd, sun), -1.0, 1.0));
+            const float px = fwidth(angle);
+            const float disc = 1.0 - smoothstep(u.sun_dir.w - px, u.sun_dir.w + px, angle);
+            bodies = float3(1.0, 0.97, 0.92) * disc * 4000.0;
+        }
+    }
+
+    // --- atmosphere segment along the ray (Hillaire per-pixel ray march)
+    float3 lum = float3(0.0);
+    float3 throughput = float3(1.0);
+    const float r0 = length(ro);
+    float t_start = 0.0;
+    float t_end = -1.0;
+    if (r0 > kTop) {
+        // Outside: enter at the near intersection with the top sphere.
+        const float b = dot(ro, rd);
+        const float c = r0 * r0 - kTop * kTop;
+        const float disc = b * b - c;
+        if (disc > 0.0 && b < 0.0) {
+            t_start = c / (-b + sqrt(disc));
+            t_end = -b + sqrt(disc);
+        }
+    } else {
+        t_end = ray_sphere(ro, rd, kTop);
+    }
+    if (hits_ground)
+        t_end = t_ground;
+    if (t_end > t_start) {
+        const float cos_sun = dot(rd, sun);
+        const float ph_r = rayleigh_phase(cos_sun);
+        const float ph_m = mie_phase(cos_sun);
+        const float seg = t_end - t_start;
+        const int kSteps = 32;
+        float t_prev = t_start;
+        for (int i = 1; i <= kSteps; ++i) {
+            // Quadratic spacing puts more samples near the camera.
+            const float f = float(i) / kSteps;
+            const float t = t_start + seg * f * f;
+            const float dt = t - t_prev;
+            const float3 p = ro + rd * (t_prev + 0.5 * dt);
+            t_prev = t;
+            const float pr = length(p);
+            const Medium m = medium_at(pr);
+            const float mu_s = dot(p / pr, sun);
+            const float shadow = ray_sphere(p, sun, kBottom) > 0.0 ? 0.0 : 1.0;
+            const float3 t_sun = sun_transmittance(trans, pr, mu_s);
+            const float3 scat = m.rayleigh + m.mie;
+            const float3 s_in = shadow * t_sun * (m.rayleigh * ph_r + m.mie * ph_m) +
+                                multiscatter(ms, pr, mu_s) * scat;
+            const float3 step_t = exp(-m.extinction * dt);
+            const float3 ext = max(m.extinction, 1e-7);
+            lum += throughput * (s_in - s_in * step_t) / ext;
+            throughput *= step_t;
+        }
+    }
+
+    // Stars, like the real ones, disappear against a bright sky.
+    const float sky_bright = dot(lum, float3(0.2126, 0.7152, 0.0722)) * exposure;
+    float3 surface = bodies + stars * exp(-sky_bright * 40.0);
+
+    // --- ground surface
+    float lat = 0.0;
+    float lon = 0.0;
+    float2 dlat = float2(0.0);
+    float2 dlon = float2(0.0);
+    if (hits_ground) {
+        const float3 p = ro + rd * t_ground;
+        const float3 n = normalize(p);
+        lat = asin(clamp(n.z, -1.0, 1.0));
+        lon = atan2(n.y, n.x);
+        dlat = float2(dfdx(lat), dfdy(lat));
+        dlon = float2(wrap_pi(dfdx(lon)), wrap_pi(dfdy(lon)));
+        const float3 albedo = sample_equirect(day_tex, samp, lat, lon, dlat, dlon);
+        const float3 lights = sample_equirect(night_tex, samp, lat, lon, dlat, dlon);
+        const float mu_s = dot(n, sun);
+        const float3 t_sun = sun_transmittance(trans, kBottom, mu_s);
+        const float3 sky_light = multiscatter(ms, kBottom, mu_s) * 2.0 * kPi; // rough skylight
+        surface = albedo / kPi * (t_sun * saturate(mu_s) + sky_light * 0.25);
+        const float night = 1.0 - smoothstep(-0.12, 0.05, mu_s);
+        surface += lights * lights * u.misc.y * night / exposure;
+    }
+
+    float3 color = lum + throughput * surface;
+    color = aces(color * exposure);
+
+    // --- lat/long grid (display space, so it stays crisp)
+    if (hits_ground && u.grid.x > 0.5) {
+        const float lat_d = lat * 180.0 / kPi;
+        const float lon_d = lon * 180.0 / kPi;
+        const float w_lat = abs(dlat.x) + abs(dlat.y);
+        const float w_lon = (abs(dlon.x) + abs(dlon.y)) * 180.0 / kPi;
+        const float wl = w_lat * 180.0 / kPi;
+        float deg = 0.0;
+        deg = max(deg, grid_level(lat_d, lon_d, wl, w_lon, 30.0));
+        deg = max(deg, grid_level(lat_d, lon_d, wl, w_lon, 10.0) * 0.8);
+        deg = max(deg, grid_level(lat_d, lon_d, wl, w_lon, 5.0) * 0.7);
+        deg = max(deg, grid_level(lat_d, lon_d, wl, w_lon, 1.0) * 0.6);
+        float minutes = 0.0;
+        float seconds = 0.0;
+        if (u.grid.x > 1.5) {
+            minutes = max(minutes, grid_level(lat_d, lon_d, wl, w_lon, 30.0 / 60.0));
+            minutes = max(minutes, grid_level(lat_d, lon_d, wl, w_lon, 10.0 / 60.0) * 0.8);
+            minutes = max(minutes, grid_level(lat_d, lon_d, wl, w_lon, 5.0 / 60.0) * 0.7);
+            minutes = max(minutes, grid_level(lat_d, lon_d, wl, w_lon, 1.0 / 60.0) * 0.6);
+            seconds = max(seconds, grid_level(lat_d, lon_d, wl, w_lon, 30.0 / 3600.0));
+            seconds = max(seconds, grid_level(lat_d, lon_d, wl, w_lon, 10.0 / 3600.0) * 0.8);
+            seconds = max(seconds, grid_level(lat_d, lon_d, wl, w_lon, 5.0 / 3600.0) * 0.7);
+            seconds = max(seconds, grid_level(lat_d, lon_d, wl, w_lon, 1.0 / 3600.0) * 0.6);
+        }
+        const float major = max(grid_line(lat_d, 1000.0, wl), grid_line(lon_d, 1000.0, w_lon));
+        color = mix(color, float3(1.0, 0.55, 0.85), seconds * 0.35); // arc-seconds: pink
+        color = mix(color, float3(0.35, 0.9, 1.0), minutes * 0.45);  // arc-minutes: cyan
+        color = mix(color, float3(0.95, 0.95, 1.0), deg * 0.6);      // degrees: white
+        color = mix(color, float3(1.0, 0.8, 0.3), major * 0.85);     // equator, prime meridian
+
+        // Sub-solar and sub-lunar markers.
+        const float3 n = float3(cos(lat) * cos(lon), cos(lat) * sin(lon), sin(lat));
+        const float px = max(w_lat, 1e-7);
+        const float sun_d = acos(clamp(dot(n, sun), -1.0, 1.0));
+        const float moon_d = acos(clamp(dot(n, normalize(u.moon_pos.xyz)), -1.0, 1.0));
+        const float r = max(0.02, px * 6.0);
+        color = mix(color, float3(1.0, 0.85, 0.2), 1.0 - smoothstep(r - px, r, sun_d));
+        color = mix(color, float3(0.85, 0.9, 1.0), 1.0 - smoothstep(r - px, r, moon_d));
+    }
+
+    // --- focus reticle at the centre of the view (the orbit pivot)
+    const float2 c = in.position.xy - size * 0.5;
+    const float s = u.grid.w;
+    const float dist = length(c);
+    const float ring = 1.0 - smoothstep(0.75 * s, 1.75 * s, abs(dist - 9.0 * s));
+    const float cross_h = (abs(c.y) < 0.9 * s && abs(c.x) > 13.0 * s && abs(c.x) < 22.0 * s) ? 1.0 : 0.0;
+    const float cross_v = (abs(c.x) < 0.9 * s && abs(c.y) > 13.0 * s && abs(c.y) < 22.0 * s) ? 1.0 : 0.0;
+    const float dot_c = 1.0 - smoothstep(1.2 * s, 2.0 * s, dist);
+    const float reticle = max(max(ring, dot_c), max(cross_h, cross_v));
+    color = mix(color, float3(1.0, 0.35, 0.2), reticle * 0.9);
+
     return float4(color, 1.0);
+}
+
+// ------------------------------------------------------------ overlay
+
+struct OverlayOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+// rect = (x, y, w, h) in NDC (y up), drawn as a 4-vertex strip.
+vertex OverlayOut overlay_vs(uint vid [[vertex_id]], constant float4& rect [[buffer(0)]])
+{
+    const float2 corner = float2(vid & 1, vid >> 1);
+    OverlayOut out;
+    out.position = float4(rect.x + corner.x * rect.z, rect.y - corner.y * rect.w, 0.0, 1.0);
+    out.uv = corner;
+    return out;
+}
+
+fragment float4 overlay_fs(OverlayOut in [[stage_in]], texture2d<float> tex [[texture(0)]])
+{
+    constexpr sampler s(filter::nearest);
+    return tex.sample(s, in.uv); // premultiplied alpha
 }
 )MSL";
 }

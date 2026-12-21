@@ -47,6 +47,9 @@ public:
     /// @brief Current content size in pixels (points x backing scale).
     [[nodiscard]] PixelSize pixel_size() const;
 
+    /// @brief Pixels per point (2 on Retina displays).
+    [[nodiscard]] float backing_scale() const;
+
     /// @brief Sets the window title.
     void set_title(std::string_view title);
 

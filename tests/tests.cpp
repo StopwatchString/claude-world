@@ -6,7 +6,8 @@
 #include "astro/sun_moon.h"
 #include "astro/time.h"
 #include "geo/geo.h"
-#include "render/sphere_mesh.h"
+#include "app/surface_camera.h"
+#include "geo/dms.h"
 
 #include <simd/simd.h>
 
@@ -74,28 +75,50 @@ void test_astro()
     expect_near_g("GMST Meeus 12.a", astro::gmst_degrees(2446895.5), 197.693195, 1e-5);
 }
 
-void test_sphere_mesh()
+void test_dms()
 {
-    const render::Mesh mesh = render::build_lat_lon_sphere(72, 144);
-    expect_g("vertex count", mesh.vertices.size() == 73u * 145u);
-    // Poles contribute one triangle per segment instead of two.
-    expect_g("index count", mesh.indices.size() == (72u * 144u * 2u - 2u * 144u) * 3u);
+    expect_g("dms north", geo::format_dms(40.446195, true) == "40°26′46.3″N");
+    expect_g("dms west", geo::format_dms(-79.948862, false) == "79°56′55.9″W");
+    expect_g("dms carry", geo::format_dms(10.99999999, true) == "11°00′00.0″N");
+    expect_g("step degrees", geo::format_step(5.0) == "5°");
+    expect_g("step minutes", geo::format_step(10.0 / 60.0) == "10′");
+    expect_g("step seconds", geo::format_step(0.5 / 3600.0) == "0.5″");
+    expect_near_g("nice 3 deg", geo::nice_step(3.0), 2.0, 1e-12);
+    expect_near_g("nice 0.2 deg", geo::nice_step(0.2), 10.0 / 60.0, 1e-12);
+    expect_near_g("nice tiny", geo::nice_step(1e-9), 0.1 / 3600.0, 1e-15);
+}
 
-    bool all_unit = true;
-    for (const render::Vertex& v : mesh.vertices)
-        all_unit = all_unit && std::fabs(simd_length(v.position.xyz) - 1.0f) < 1e-5f;
-    expect_g("vertices on the unit sphere", all_unit);
+void test_camera()
+{
+    // North-up, straight down: the camera is straight above the focus, looks
+    // at it, and screen up is north.
+    const app::SurfaceCamera top{.focus = {.lat_deg = 40.0, .lon_deg = -100.0}, .heading_deg = 0.0, .tilt_deg = 0.0,
+                                 .range_km = 500.0};
+    const app::CameraPose p = app::pose(top);
+    const simd_double3 focus = geo::to_unit_vector(top.focus) * app::kEarthRadiusKm;
+    expect_near_g("top altitude", p.altitude_km, 500.0, 1e-6);
+    expect_near_g("looks at focus", simd_dot(simd_normalize(focus - p.position), p.forward), 1.0, 1e-12);
+    expect_g("north is up", simd_dot(p.up, simd_make_double3(0.0, 0.0, 1.0)) > 0.7);
 
-    // Every triangle winds counter-clockwise seen from outside, i.e. its
-    // geometric normal points away from the centre.
-    bool outward = true;
-    for (size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
-        const simd_float3 a = mesh.vertices[mesh.indices[i]].position.xyz;
-        const simd_float3 b = mesh.vertices[mesh.indices[i + 1]].position.xyz;
-        const simd_float3 c = mesh.vertices[mesh.indices[i + 2]].position.xyz;
-        outward = outward && simd_dot(simd_cross(b - a, c - a), a + b + c) > 0.0f;
-    }
-    expect_g("triangles face outward", outward);
+    // Collision: a near-horizontal tilt at close range would put the camera
+    // under the ground; constrain() lowers the tilt to stay above it.
+    const app::SurfaceCamera low = app::constrain(app::SurfaceCamera{
+        .focus = {.lat_deg = 10.0, .lon_deg = 20.0}, .heading_deg = 30.0, .tilt_deg = 89.0, .range_km = 0.1});
+    expect_g("tilt reduced", low.tilt_deg < 89.0);
+    expect_g("camera above ground", app::pose(low).altitude_km >= app::kMinCameraAltitudeKm - 1e-9);
+    // Far away the same tilt is fine.
+    const app::SurfaceCamera far = app::constrain(app::SurfaceCamera{
+        .focus = {.lat_deg = 10.0, .lon_deg = 20.0}, .heading_deg = 30.0, .tilt_deg = 60.0, .range_km = 20000.0});
+    expect_near_g("tilt kept when clear", far.tilt_deg, 60.0, 1e-9);
+
+    // Grid stepping with heading 0 walks exactly along lat/long.
+    const app::SurfaceCamera stepped = app::step_grid(top, 3, -2, 0.5);
+    expect_near_g("step lon", stepped.focus.lon_deg, -98.5, 1e-9);
+    expect_near_g("step lat", stepped.focus.lat_deg, 39.0, 1e-9);
+
+    // Panning 111.195 km north moves ~1 degree of latitude.
+    const app::SurfaceCamera panned = app::pan_km(top, 0.0, 111.19492664);
+    expect_near_g("pan north", panned.focus.lat_deg, 41.0, 1e-6);
 }
 
 /// @brief Right ascension / declination (degrees) of a vector.
@@ -158,7 +181,8 @@ int main()
 {
     test_geo();
     test_astro();
-    test_sphere_mesh();
+    test_dms();
+    test_camera();
     test_ephemeris();
     if (g_failures == 0)
         std::cout << "all tests passed\n";

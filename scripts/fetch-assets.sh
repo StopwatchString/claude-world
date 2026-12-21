@@ -3,6 +3,8 @@
 #   - JPL DE440s planetary ephemeris (Sun/Moon/Earth positions, 1849-2150)
 #   - NASA Blue Marble Next Generation, one image per month (day surface)
 #   - NASA Black Marble 2016 (city lights for the night side)
+# With --hires, also fetches the 21600x10800 Blue Marble for every month
+# (~30 MB each, 2 km per pixel instead of 7.4 km); the app prefers these.
 # Re-running skips files that are already present.
 set -eu
 cd "$(dirname "$0")/.."
@@ -29,3 +31,12 @@ for month in january february march april may june july august september october
 done
 
 fetch https://assets.science.nasa.gov/content/dam/science/esd/eo/images/imagerecords/144000/144898/BlackMarble_2016_01deg.jpg assets/earth_night.jpg
+
+if [ "${1:-}" = "--hires" ]; then
+    i=1
+    for month in january february march april may june july august september october november december; do
+        mm=$(printf '%02d' "$i")
+        fetch "$BMNG/$month/world.topo.bathy.2004$mm.3x21600x10800.jpg" "assets/earth_day_${mm}_hires.jpg"
+        i=$((i + 1))
+    done
+fi

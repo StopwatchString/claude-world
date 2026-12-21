@@ -12,6 +12,12 @@
 
 namespace render {
 
+namespace {
+
+constexpr uint32_t kMaxTextureSize = 16384;
+
+} // namespace
+
 NS::SharedPtr<MTL::Texture> load_texture(MTL::Device* device, MTL::CommandQueue* queue, const std::string& path)
 {
     assert(device != nullptr && queue != nullptr);
@@ -43,16 +49,29 @@ NS::SharedPtr<MTL::Texture> load_texture(MTL::Device* device, MTL::CommandQueue*
     CGColorSpaceRelease(space);
     CGImageRelease(image);
 
-    const uint32_t levels = static_cast<uint32_t>(std::floor(std::log2(std::max(width, height)))) + 1;
-    MTL::TextureDescriptor* desc =
-        MTL::TextureDescriptor::texture2DDescriptor(MTL::PixelFormatRGBA8Unorm_sRGB, width, height, true);
+    uint32_t slices = 1;
+    while (width / slices > kMaxTextureSize || width % slices != 0)
+        ++slices;
+    const uint32_t slice_width = width / slices;
+    const uint32_t levels = static_cast<uint32_t>(std::floor(std::log2(std::max(slice_width, height)))) + 1;
+    NS::SharedPtr<MTL::TextureDescriptor> desc = NS::TransferPtr(MTL::TextureDescriptor::alloc()->init());
+    desc->setTextureType(MTL::TextureType2DArray);
+    desc->setPixelFormat(MTL::PixelFormatRGBA8Unorm_sRGB);
+    desc->setWidth(slice_width);
+    desc->setHeight(height);
+    desc->setArrayLength(slices);
     desc->setMipmapLevelCount(levels);
     desc->setUsage(MTL::TextureUsageShaderRead);
     desc->setStorageMode(MTL::StorageModeShared);
-    NS::SharedPtr<MTL::Texture> texture = NS::TransferPtr(device->newTexture(desc));
-    if (!texture)
+    NS::SharedPtr<MTL::Texture> texture = NS::TransferPtr(device->newTexture(desc.get()));
+    if (!texture) {
+        std::cerr << std::format("texture: cannot allocate {}x{} x{} for {}\n", slice_width, height, slices, path);
         return {};
-    texture->replaceRegion(MTL::Region::Make2D(0, 0, width, height), 0, pixels.data(), row_bytes);
+    }
+    for (uint32_t i = 0; i < slices; ++i) {
+        const uint8_t* origin = pixels.data() + static_cast<size_t>(i) * slice_width * 4;
+        texture->replaceRegion(MTL::Region::Make2D(0, 0, slice_width, height), 0, i, origin, row_bytes, 0);
+    }
 
     MTL::CommandBuffer* cmd = queue->commandBuffer();
     MTL::BlitCommandEncoder* blit = cmd->blitCommandEncoder();

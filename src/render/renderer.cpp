@@ -1,13 +1,12 @@
 #include "render/renderer.h"
 
-#include "render/math.h"
 #include "render/shaders.h"
-#include "render/sphere_mesh.h"
 #include "render/texture_loader.h"
 
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
 
+#include <cmath>
 #include <format>
 #include <iostream>
 #include <string>
@@ -18,11 +17,14 @@ namespace render {
 namespace {
 
 constexpr MTL::PixelFormat kColorFormat = MTL::PixelFormatBGRA8Unorm_sRGB;
-constexpr MTL::PixelFormat kDepthFormat = MTL::PixelFormatDepth32Float;
-constexpr uint32_t kLatSteps = 128; // geometry only: surface detail comes from textures
-constexpr uint32_t kLonSteps = 256;
-constexpr float kMoonRadius = 1737.4f / 6371.0f;           // Earth radii
-constexpr float kSunAngularRadius = 0.004654f;             // rad (695,700 km at 1 AU)
+constexpr double kEarthRadiusKm = 6371.0;
+constexpr float kMoonRadiusKm = 1737.4f;
+constexpr float kSunAngularRadius = 0.004654f; ///< rad (695,700 km at 1 AU)
+constexpr float kNightLightGain = 0.45f;
+constexpr uint32_t kTransmittanceW = 256;
+constexpr uint32_t kTransmittanceH = 64;
+constexpr uint32_t kMultiscatterSize = 32;
+constexpr float kOverlayMarginPoints = 12.0f;
 
 /// @brief Writes tightly packed BGRA8 sRGB pixels to a PNG via ImageIO.
 bool write_png(const std::string& path, const std::vector<uint8_t>& bgra, const uint32_t width,
@@ -59,26 +61,37 @@ void report(const std::string_view what, const NS::Error* error)
     std::cerr << std::format("renderer: {}: {}\n", what, detail);
 }
 
-/// @brief Builds a render pipeline from two functions in `library`.
-NS::SharedPtr<MTL::RenderPipelineState> make_pipeline(MTL::Device* device, MTL::Library* library,
-                                                      const char* vs, const char* fs, const bool depth)
+/// @brief Looks up a function in `library`.
+NS::SharedPtr<MTL::Function> function(MTL::Library* library, const char* name)
 {
-    NS::SharedPtr<MTL::Function> vfn =
-        NS::TransferPtr(library->newFunction(NS::String::string(vs, NS::UTF8StringEncoding)));
-    NS::SharedPtr<MTL::Function> ffn =
-        NS::TransferPtr(library->newFunction(NS::String::string(fs, NS::UTF8StringEncoding)));
-    if (!vfn || !ffn) {
-        std::cerr << std::format("renderer: missing shader function {} / {}\n", vs, fs);
-        return {};
-    }
+    NS::SharedPtr<MTL::Function> fn =
+        NS::TransferPtr(library->newFunction(NS::String::string(name, NS::UTF8StringEncoding)));
+    if (!fn)
+        std::cerr << std::format("renderer: missing shader function {}\n", name);
+    return fn;
+}
 
+/// @brief Builds a render pipeline; `blend` enables premultiplied alpha.
+NS::SharedPtr<MTL::RenderPipelineState> make_pipeline(MTL::Device* device, MTL::Library* library, const char* vs,
+                                                      const char* fs, const bool blend)
+{
+    NS::SharedPtr<MTL::Function> vfn = function(library, vs);
+    NS::SharedPtr<MTL::Function> ffn = function(library, fs);
+    if (!vfn || !ffn)
+        return {};
     NS::SharedPtr<MTL::RenderPipelineDescriptor> desc =
         NS::TransferPtr(MTL::RenderPipelineDescriptor::alloc()->init());
     desc->setVertexFunction(vfn.get());
     desc->setFragmentFunction(ffn.get());
-    desc->colorAttachments()->object(0)->setPixelFormat(kColorFormat);
-    desc->setDepthAttachmentPixelFormat(depth ? kDepthFormat : MTL::PixelFormatInvalid);
-
+    MTL::RenderPipelineColorAttachmentDescriptor* color = desc->colorAttachments()->object(0);
+    color->setPixelFormat(kColorFormat);
+    if (blend) {
+        color->setBlendingEnabled(true);
+        color->setSourceRGBBlendFactor(MTL::BlendFactorOne);
+        color->setSourceAlphaBlendFactor(MTL::BlendFactorOne);
+        color->setDestinationRGBBlendFactor(MTL::BlendFactorOneMinusSourceAlpha);
+        color->setDestinationAlphaBlendFactor(MTL::BlendFactorOneMinusSourceAlpha);
+    }
     NS::Error* error = nullptr;
     NS::SharedPtr<MTL::RenderPipelineState> pipeline =
         NS::TransferPtr(device->newRenderPipelineState(desc.get(), &error));
@@ -87,15 +100,20 @@ NS::SharedPtr<MTL::RenderPipelineState> make_pipeline(MTL::Device* device, MTL::
     return pipeline;
 }
 
-/// @brief Builds a depth-stencil state.
-NS::SharedPtr<MTL::DepthStencilState> make_depth_state(MTL::Device* device, const MTL::CompareFunction compare,
-                                                       const bool write)
+/// @brief Creates a GPU-private float texture usable by compute writes.
+NS::SharedPtr<MTL::Texture> make_lut(MTL::Device* device, const uint32_t width, const uint32_t height)
 {
-    NS::SharedPtr<MTL::DepthStencilDescriptor> desc =
-        NS::TransferPtr(MTL::DepthStencilDescriptor::alloc()->init());
-    desc->setDepthCompareFunction(compare);
-    desc->setDepthWriteEnabled(write);
-    return NS::TransferPtr(device->newDepthStencilState(desc.get()));
+    MTL::TextureDescriptor* desc =
+        MTL::TextureDescriptor::texture2DDescriptor(MTL::PixelFormatRGBA16Float, width, height, false);
+    desc->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite);
+    desc->setStorageMode(MTL::StorageModePrivate);
+    return NS::TransferPtr(device->newTexture(desc));
+}
+
+/// @brief Converts a double vector to float.
+simd_float3 to_float(const simd_double3 v)
+{
+    return simd_make_float3(static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(v.z));
 }
 
 } // namespace
@@ -110,18 +128,14 @@ Renderer& Renderer::operator=(Renderer&& other) noexcept
         m_device = std::move(other.m_device);
         m_queue = std::move(other.m_queue);
         m_layer = std::move(other.m_layer);
-        m_sky_pipeline = std::move(other.m_sky_pipeline);
-        m_earth_pipeline = std::move(other.m_earth_pipeline);
-        m_moon_pipeline = std::move(other.m_moon_pipeline);
-        m_sky_depth = std::move(other.m_sky_depth);
-        m_solid_depth = std::move(other.m_solid_depth);
+        m_scene_pipeline = std::move(other.m_scene_pipeline);
+        m_overlay_pipeline = std::move(other.m_overlay_pipeline);
         m_sampler = std::move(other.m_sampler);
+        m_transmittance = std::move(other.m_transmittance);
+        m_multiscatter = std::move(other.m_multiscatter);
         m_day = std::move(other.m_day);
         m_night = std::move(other.m_night);
-        m_vertices = std::move(other.m_vertices);
-        m_indices = std::move(other.m_indices);
-        m_depth = std::move(other.m_depth);
-        m_index_count = other.m_index_count;
+        m_overlay = std::move(other.m_overlay);
     }
     return *this;
 }
@@ -150,20 +164,17 @@ std::optional<Renderer> Renderer::create(const RendererAssets& assets)
         return std::nullopt;
     }
 
-    r.m_sky_pipeline = make_pipeline(r.m_device.get(), library.get(), "sky_vs", "sky_fs", true);
-    r.m_earth_pipeline = make_pipeline(r.m_device.get(), library.get(), "sphere_vs", "earth_fs", true);
-    r.m_moon_pipeline = make_pipeline(r.m_device.get(), library.get(), "sphere_vs", "moon_fs", true);
-    if (!r.m_sky_pipeline || !r.m_earth_pipeline || !r.m_moon_pipeline)
+    r.m_scene_pipeline = make_pipeline(r.m_device.get(), library.get(), "fullscreen_vs", "scene_fs", false);
+    r.m_overlay_pipeline = make_pipeline(r.m_device.get(), library.get(), "overlay_vs", "overlay_fs", true);
+    if (!r.m_scene_pipeline || !r.m_overlay_pipeline || !r.build_luts(library.get()))
         return std::nullopt;
-    r.m_sky_depth = make_depth_state(r.m_device.get(), MTL::CompareFunctionAlways, false);
-    r.m_solid_depth = make_depth_state(r.m_device.get(), MTL::CompareFunctionLess, true);
 
     NS::SharedPtr<MTL::SamplerDescriptor> sampler = NS::TransferPtr(MTL::SamplerDescriptor::alloc()->init());
     sampler->setMinFilter(MTL::SamplerMinMagFilterLinear);
     sampler->setMagFilter(MTL::SamplerMinMagFilterLinear);
     sampler->setMipFilter(MTL::SamplerMipFilterLinear);
     sampler->setMaxAnisotropy(8);
-    sampler->setSAddressMode(MTL::SamplerAddressModeRepeat);
+    sampler->setSAddressMode(MTL::SamplerAddressModeClampToEdge); // slices are clamped; seams are 1 texel
     sampler->setTAddressMode(MTL::SamplerAddressModeClampToEdge);
     r.m_sampler = NS::TransferPtr(r.m_device->newSamplerState(sampler.get()));
 
@@ -171,14 +182,42 @@ std::optional<Renderer> Renderer::create(const RendererAssets& assets)
     r.m_night = load_texture(r.m_device.get(), r.m_queue.get(), assets.night_texture);
     if (!r.m_day || !r.m_night)
         return std::nullopt;
-
-    const Mesh mesh = build_lat_lon_sphere(kLatSteps, kLonSteps);
-    r.m_vertices = NS::TransferPtr(r.m_device->newBuffer(
-        mesh.vertices.data(), mesh.vertices.size() * sizeof(Vertex), MTL::ResourceStorageModeShared));
-    r.m_indices = NS::TransferPtr(r.m_device->newBuffer(
-        mesh.indices.data(), mesh.indices.size() * sizeof(uint32_t), MTL::ResourceStorageModeShared));
-    r.m_index_count = static_cast<uint32_t>(mesh.indices.size());
     return r;
+}
+
+bool Renderer::build_luts(MTL::Library* library)
+{
+    m_transmittance = make_lut(m_device.get(), kTransmittanceW, kTransmittanceH);
+    m_multiscatter = make_lut(m_device.get(), kMultiscatterSize, kMultiscatterSize);
+    NS::SharedPtr<MTL::Function> trans_fn = function(library, "transmittance_lut");
+    NS::SharedPtr<MTL::Function> ms_fn = function(library, "multiscatter_lut");
+    if (!m_transmittance || !m_multiscatter || !trans_fn || !ms_fn)
+        return false;
+
+    NS::Error* error = nullptr;
+    NS::SharedPtr<MTL::ComputePipelineState> trans_pipe =
+        NS::TransferPtr(m_device->newComputePipelineState(trans_fn.get(), &error));
+    NS::SharedPtr<MTL::ComputePipelineState> ms_pipe =
+        NS::TransferPtr(m_device->newComputePipelineState(ms_fn.get(), &error));
+    if (!trans_pipe || !ms_pipe) {
+        report("LUT pipelines", error);
+        return false;
+    }
+
+    MTL::CommandBuffer* cmd = m_queue->commandBuffer();
+    MTL::ComputeCommandEncoder* enc = cmd->computeCommandEncoder();
+    const MTL::Size group(8, 8, 1);
+    enc->setComputePipelineState(trans_pipe.get());
+    enc->setTexture(m_transmittance.get(), 0);
+    enc->dispatchThreads(MTL::Size(kTransmittanceW, kTransmittanceH, 1), group);
+    enc->setComputePipelineState(ms_pipe.get());
+    enc->setTexture(m_transmittance.get(), 0);
+    enc->setTexture(m_multiscatter.get(), 1);
+    enc->dispatchThreads(MTL::Size(kMultiscatterSize, kMultiscatterSize, 1), group);
+    enc->endEncoding();
+    cmd->commit();
+    cmd->waitUntilCompleted();
+    return true;
 }
 
 bool Renderer::set_day_texture(const std::string& path)
@@ -190,23 +229,30 @@ bool Renderer::set_day_texture(const std::string& path)
     return true;
 }
 
+void Renderer::set_overlay(const RgbaImage& image)
+{
+    if (image.width == 0 || image.height == 0) {
+        m_overlay = {};
+        return;
+    }
+    if (!m_overlay || m_overlay->width() != image.width || m_overlay->height() != image.height) {
+        MTL::TextureDescriptor* desc = MTL::TextureDescriptor::texture2DDescriptor(
+            MTL::PixelFormatRGBA8Unorm_sRGB, image.width, image.height, false);
+        desc->setUsage(MTL::TextureUsageShaderRead);
+        desc->setStorageMode(MTL::StorageModeShared);
+        m_overlay = NS::TransferPtr(m_device->newTexture(desc));
+    }
+    m_overlay->replaceRegion(MTL::Region::Make2D(0, 0, image.width, image.height), 0, image.pixels.data(),
+                             static_cast<NS::UInteger>(image.width) * 4);
+}
+
 CA::MetalLayer* Renderer::layer() const
 {
     return m_layer.get();
 }
 
-void Renderer::ensure_depth(const uint32_t width, const uint32_t height)
-{
-    if (m_depth && m_depth->width() == width && m_depth->height() == height)
-        return;
-    MTL::TextureDescriptor* desc =
-        MTL::TextureDescriptor::texture2DDescriptor(kDepthFormat, width, height, false);
-    desc->setUsage(MTL::TextureUsageRenderTarget);
-    desc->setStorageMode(MTL::StorageModePrivate);
-    m_depth = NS::TransferPtr(m_device->newTexture(desc));
-}
-
-void Renderer::draw_frame(const FrameParams& params, const uint32_t width, const uint32_t height)
+void Renderer::draw_frame(const FrameParams& params, const uint32_t width, const uint32_t height,
+                          const float ui_scale)
 {
     if (width == 0 || height == 0)
         return;
@@ -214,15 +260,14 @@ void Renderer::draw_frame(const FrameParams& params, const uint32_t width, const
     CA::MetalDrawable* drawable = m_layer->nextDrawable();
     if (drawable == nullptr)
         return;
-
     MTL::CommandBuffer* cmd = m_queue->commandBuffer();
-    encode_scene(cmd, drawable->texture(), params, width, height);
+    encode(cmd, drawable->texture(), params, width, height, ui_scale);
     cmd->presentDrawable(drawable);
     cmd->commit();
 }
 
 bool Renderer::capture_png(const FrameParams& params, const uint32_t width, const uint32_t height,
-                           const std::string& path)
+                           const float ui_scale, const std::string& path)
 {
     MTL::TextureDescriptor* desc = MTL::TextureDescriptor::texture2DDescriptor(kColorFormat, width, height, false);
     desc->setUsage(MTL::TextureUsageRenderTarget);
@@ -230,9 +275,8 @@ bool Renderer::capture_png(const FrameParams& params, const uint32_t width, cons
     NS::SharedPtr<MTL::Texture> target = NS::TransferPtr(m_device->newTexture(desc));
     if (!target)
         return false;
-
     MTL::CommandBuffer* cmd = m_queue->commandBuffer();
-    encode_scene(cmd, target.get(), params, width, height);
+    encode(cmd, target.get(), params, width, height, ui_scale);
     cmd->commit();
     cmd->waitUntilCompleted();
 
@@ -242,67 +286,81 @@ bool Renderer::capture_png(const FrameParams& params, const uint32_t width, cons
     return write_png(path, pixels, width, height);
 }
 
-void Renderer::encode_scene(MTL::CommandBuffer* cmd, MTL::Texture* color_target, const FrameParams& params,
-                            const uint32_t width, const uint32_t height)
+double Renderer::benchmark(const FrameParams& params, const uint32_t width, const uint32_t height,
+                           const uint32_t frames)
 {
-    ensure_depth(width, height);
+    MTL::TextureDescriptor* desc = MTL::TextureDescriptor::texture2DDescriptor(kColorFormat, width, height, false);
+    desc->setUsage(MTL::TextureUsageRenderTarget);
+    desc->setStorageMode(MTL::StorageModePrivate);
+    NS::SharedPtr<MTL::Texture> target = NS::TransferPtr(m_device->newTexture(desc));
+    double total_ms = 0.0;
+    for (uint32_t i = 0; i < frames; ++i) {
+        MTL::CommandBuffer* cmd = m_queue->commandBuffer();
+        encode(cmd, target.get(), params, width, height, 2.0f);
+        cmd->commit();
+        cmd->waitUntilCompleted();
+        total_ms += (cmd->GPUEndTime() - cmd->GPUStartTime()) * 1000.0;
+    }
+    return frames > 0 ? total_ms / frames : 0.0;
+}
 
+void Renderer::encode(MTL::CommandBuffer* cmd, MTL::Texture* color_target, const FrameParams& params,
+                      const uint32_t width, const uint32_t height, const float ui_scale)
+{
+    const simd_double3 forward = simd_normalize(params.camera_forward);
+    const simd_double3 right = simd_normalize(simd_cross(forward, params.camera_up));
+    const simd_double3 up = simd_cross(right, forward);
     const float aspect = static_cast<float>(width) / static_cast<float>(height);
-    const simd_float4x4 proj = math::perspective(params.fov_y_radians, aspect, params.near_z, params.far_z);
-    const simd_float4x4 view = math::look_at(params.camera_pos, simd_make_float3(0.0f, 0.0f, 0.0f), params.camera_up);
-    const simd_float4x4 view_proj = simd_mul(proj, view);
+    const float tan_y = std::tan(params.fov_y_radians * 0.5f);
+    const double cam_r = simd_length(params.camera_pos);
+    const double altitude = cam_r - kEarthRadiusKm;
+
     const simd_float3x3 sky = params.sky_from_world;
-    const FrameUniforms uniforms{
-        .view_proj = view_proj,
-        .inv_view_proj = simd_inverse(view_proj),
+    const SceneUniforms u{
+        .cam_pos = simd_make_float4(to_float(params.camera_pos), static_cast<float>(altitude)),
+        .cam_right = simd_make_float4(to_float(right), tan_y * aspect),
+        .cam_up = simd_make_float4(to_float(up), tan_y),
+        .cam_forward = simd_make_float4(to_float(forward), params.exposure),
+        .sun_dir = simd_make_float4(simd_normalize(params.sun_dir), kSunAngularRadius),
+        .moon_pos = simd_make_float4(params.moon_pos, kMoonRadiusKm),
         .sky_from_world = simd_matrix(simd_make_float4(sky.columns[0], 0.0f), simd_make_float4(sky.columns[1], 0.0f),
                                       simd_make_float4(sky.columns[2], 0.0f), simd_make_float4(0.0f, 0.0f, 0.0f, 1.0f)),
-        .sun_dir = simd_make_float4(simd_normalize(params.sun_dir), 0.0f),
-        .moon_pos = simd_make_float4(params.moon_pos, kMoonRadius),
-        .camera_pos = simd_make_float4(params.camera_pos, 1.0f),
-        .grid = simd_make_float4(params.grid_on ? 1.0f : 0.0f, params.grid_step_deg, kSunAngularRadius, 0.0f),
+        .grid = simd_make_float4(params.grid == GridMode::Degrees                 ? 1.0f
+                                 : params.grid == GridMode::DegreesMinutesSeconds ? 2.0f
+                                                                                  : 0.0f,
+                                 static_cast<float>(width), static_cast<float>(height), ui_scale),
+        // |cam|^2 - R^2 = h (2R + h), exact even when h is tiny.
+        .misc = simd_make_float4(static_cast<float>(altitude * (2.0 * kEarthRadiusKm + altitude)), kNightLightGain,
+                                 0.0f, 0.0f),
     };
-    const ObjectUniforms earth{.model = matrix_identity_float4x4};
-    const simd_float4x4 moon_translate =
-        simd_matrix(simd_make_float4(kMoonRadius, 0.0f, 0.0f, 0.0f), simd_make_float4(0.0f, kMoonRadius, 0.0f, 0.0f),
-                    simd_make_float4(0.0f, 0.0f, kMoonRadius, 0.0f), simd_make_float4(params.moon_pos, 1.0f));
-    const ObjectUniforms moon{.model = moon_translate};
 
     MTL::RenderPassDescriptor* pass = MTL::RenderPassDescriptor::renderPassDescriptor();
     MTL::RenderPassColorAttachmentDescriptor* color = pass->colorAttachments()->object(0);
     color->setTexture(color_target);
-    color->setLoadAction(MTL::LoadActionDontCare); // the sky covers every pixel
+    color->setLoadAction(MTL::LoadActionDontCare); // the scene covers every pixel
     color->setStoreAction(MTL::StoreActionStore);
-    MTL::RenderPassDepthAttachmentDescriptor* depth = pass->depthAttachment();
-    depth->setTexture(m_depth.get());
-    depth->setLoadAction(MTL::LoadActionClear);
-    depth->setClearDepth(1.0);
-    depth->setStoreAction(MTL::StoreActionDontCare);
 
     MTL::RenderCommandEncoder* enc = cmd->renderCommandEncoder(pass);
-
-    enc->setRenderPipelineState(m_sky_pipeline.get());
-    enc->setDepthStencilState(m_sky_depth.get());
-    enc->setFragmentBytes(&uniforms, sizeof(uniforms), 1);
+    enc->setRenderPipelineState(m_scene_pipeline.get());
+    enc->setFragmentBytes(&u, sizeof(u), 0);
+    enc->setFragmentTexture(m_transmittance.get(), 0);
+    enc->setFragmentTexture(m_multiscatter.get(), 1);
+    enc->setFragmentTexture(m_day.get(), 2);
+    enc->setFragmentTexture(m_night.get(), 3);
+    enc->setFragmentSamplerState(m_sampler.get(), 0);
     enc->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0), NS::UInteger(3));
 
-    enc->setDepthStencilState(m_solid_depth.get());
-    enc->setFrontFacingWinding(MTL::WindingCounterClockwise);
-    enc->setCullMode(MTL::CullModeBack);
-    enc->setVertexBuffer(m_vertices.get(), 0, 0);
-    enc->setVertexBytes(&uniforms, sizeof(uniforms), 1);
-
-    enc->setRenderPipelineState(m_earth_pipeline.get());
-    enc->setVertexBytes(&earth, sizeof(earth), 2);
-    enc->setFragmentTexture(m_day.get(), 0);
-    enc->setFragmentTexture(m_night.get(), 1);
-    enc->setFragmentSamplerState(m_sampler.get(), 0);
-    enc->drawIndexedPrimitives(MTL::PrimitiveTypeTriangle, m_index_count, MTL::IndexTypeUInt32, m_indices.get(), 0);
-
-    enc->setRenderPipelineState(m_moon_pipeline.get());
-    enc->setVertexBytes(&moon, sizeof(moon), 2);
-    enc->drawIndexedPrimitives(MTL::PrimitiveTypeTriangle, m_index_count, MTL::IndexTypeUInt32, m_indices.get(), 0);
-
+    if (m_overlay) {
+        const float margin = kOverlayMarginPoints * ui_scale;
+        const simd_float4 rect = simd_make_float4(
+            -1.0f + 2.0f * margin / static_cast<float>(width), 1.0f - 2.0f * margin / static_cast<float>(height),
+            2.0f * static_cast<float>(m_overlay->width()) / static_cast<float>(width),
+            2.0f * static_cast<float>(m_overlay->height()) / static_cast<float>(height));
+        enc->setRenderPipelineState(m_overlay_pipeline.get());
+        enc->setVertexBytes(&rect, sizeof(rect), 0);
+        enc->setFragmentTexture(m_overlay.get(), 0);
+        enc->drawPrimitives(MTL::PrimitiveTypeTriangleStrip, NS::UInteger(0), NS::UInteger(4));
+    }
     enc->endEncoding();
 }
 

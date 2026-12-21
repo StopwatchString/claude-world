@@ -1,0 +1,7 @@
+-xc++
+-std=c++23
+-Isrc
+-Ithird_party/metal-cpp
+-I/Users/mspeck/dev/steamcontroller-api/include
+-Wall
+-Wextra

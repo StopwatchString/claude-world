@@ -59,6 +59,7 @@ ControllerInput& ControllerInput::operator=(ControllerInput&& other) noexcept
 FrameInput ControllerInput::update(const float dt_seconds)
 {
     FrameInput out{.stick = simd_make_float2(0.0f, 0.0f),
+                   .left_stick = simd_make_float2(0.0f, 0.0f),
                    .pad_steps_x = 0,
                    .pad_steps_y = 0,
                    .time_steps = 0,
@@ -66,7 +67,9 @@ FrameInput ControllerInput::update(const float dt_seconds)
                    .zoom = 0.0f,
                    .reset = false,
                    .live_time = false,
-                   .toggle_grid = false};
+                   .cycle_grid = false,
+                   .level_view = false,
+                   .toggle_help = false};
 
     if (!m_controller) {
         m_reconnect_timer -= dt_seconds;
@@ -83,6 +86,7 @@ FrameInput ControllerInput::update(const float dt_seconds)
     static_cast<void>(m_controller->poll(state)); // state is valid even if unchanged
 
     out.stick = shape_stick(state.rightStick);
+    out.left_stick = shape_stick(state.leftStick);
     out.zoom = state.rightTrigger - state.leftTrigger;
     const simd_int2 orbit = track_pad(state.rightTrackpad, sc::Pad::Right, dt_seconds, m_right_pad);
     out.pad_steps_x = orbit.x;
@@ -96,7 +100,9 @@ FrameInput ControllerInput::update(const float dt_seconds)
         out.time_scale_change += 1;
     if (pressed(state.buttons, m_prev_buttons, sc::Button::DpadLeft))
         out.time_scale_change -= 1;
-    out.toggle_grid = pressed(state.buttons, m_prev_buttons, sc::Button::Y);
+    out.cycle_grid = pressed(state.buttons, m_prev_buttons, sc::Button::Y);
+    out.level_view = pressed(state.buttons, m_prev_buttons, sc::Button::X);
+    out.toggle_help = pressed(state.buttons, m_prev_buttons, sc::Button::Menu);
     const bool up = pressed(state.buttons, m_prev_buttons, sc::Button::DpadUp);
     const bool down = pressed(state.buttons, m_prev_buttons, sc::Button::DpadDown);
     if (up || down) {

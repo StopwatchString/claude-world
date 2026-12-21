@@ -177,6 +177,12 @@ PixelSize Window::pixel_size() const
     };
 }
 
+float Window::backing_scale() const
+{
+    assert(m_ns_window != nullptr);
+    return static_cast<float>(send<double>(m_ns_window, "backingScaleFactor"));
+}
+
 void Window::set_title(const std::string_view title)
 {
     assert(m_ns_window != nullptr);

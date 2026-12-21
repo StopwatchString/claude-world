@@ -15,6 +15,7 @@ namespace input {
 ///        right on screen, +y moves it up.
 struct FrameInput {
     simd_float2 stick;   ///< right stick after deadzone/curve, -1..1 per axis
+    simd_float2 left_stick; ///< left stick after deadzone/curve, -1..1 per axis
     int32_t pad_steps_x; ///< right trackpad detents crossed this frame
     int32_t pad_steps_y;
     int32_t time_steps;  ///< left trackpad detents along x (+ = forward in time)
@@ -22,7 +23,9 @@ struct FrameInput {
     float zoom;          ///< right trigger - left trigger, -1..1 (+ = closer)
     bool reset;          ///< A: restore the initial camera
     bool live_time;      ///< B: jump back to the live UTC clock
-    bool toggle_grid;    ///< Y: lat/long lines and sub-solar/lunar markers
+    bool cycle_grid;     ///< Y: grid off / degrees / degrees + minutes + seconds
+    bool level_view;     ///< X: heading north, look straight down
+    bool toggle_help;    ///< Menu: show/hide the controls legend
 };
 
 /// @brief Detent tracking state for one trackpad.
@@ -37,9 +40,10 @@ struct PadDetents {
 /// Trackpads are segmented ("detent") inputs: finger travel accumulates, and
 /// every `tick_length()` of travel along an axis emits exactly one step plus
 /// one haptic tick on that pad, so every click you feel is one step.
-/// Right stick and right trackpad: orbit. Left trackpad left/right: time.
-/// Triggers: zoom. D-pad up/down: ticks across the pad (sensitivity); D-pad
-/// left/right: time step size. A: reset camera; B: live time; Y: grid.
+/// Right stick and right trackpad: pan the focus. Left stick: heading/tilt.
+/// Left trackpad left/right: time. Triggers: zoom. D-pad up/down: ticks
+/// across the pad (sensitivity); D-pad left/right: time step size.
+/// A: reset camera; B: live time; X: level view; Y: grid; Menu: help.
 /// If no controller is connected, it retries opening one every few seconds.
 class ControllerInput final {
 public:
