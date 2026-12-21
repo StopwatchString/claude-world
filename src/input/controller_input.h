@@ -12,9 +12,9 @@ namespace input {
 
 /// @brief What the controller asked for during one frame.
 struct FrameInput {
-    float yaw_deg;   ///< rotate about the view's up axis; + moves the front surface right
-    float pitch_deg; ///< rotate about the view's right axis; + moves the front surface up
-    bool reset;      ///< restore the initial orientation
+    float yaw_deg;   ///< orbit about the view's up axis; + moves the facing surface right
+    float pitch_deg; ///< orbit about the view's right axis; + moves the facing surface up
+    bool reset;      ///< restore the initial camera orbit
 };
 
 /// @brief Turns Steam Controller state into rotation input.
@@ -24,7 +24,7 @@ struct FrameInput {
 /// and every `tick_length()` of travel along an axis emits exactly one
 /// `kDegreesPerTick` step plus one haptic tick on the right pad, so every
 /// click you feel is one step on screen. D-pad up/down changes the number of
-/// ticks across the pad (sensitivity); A resets the orientation.
+/// ticks across the pad (sensitivity); A resets the camera.
 /// If no controller is connected, it retries opening one every few seconds.
 class ControllerInput final {
 public:

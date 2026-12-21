@@ -24,8 +24,9 @@ struct FrameUniforms {
 
 /// @brief What the app wants drawn this frame.
 struct FrameParams {
-    simd_quatf sphere_orientation; ///< rotates the world-frame sphere into view
-    simd_float3 camera_pos;        ///< world space, looking at the origin, +Z up
+    simd_float4x4 planet_model; ///< places the planet in the world (identity for now; GMST later)
+    simd_float3 camera_pos;     ///< world space; the camera looks at the origin
+    simd_float3 camera_up;      ///< world space, roughly perpendicular to camera_pos
     simd_float3 sun_dir;           ///< world space, toward the sun
     float fov_y_radians;
 };

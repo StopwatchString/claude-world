@@ -3,7 +3,7 @@
 Pure C++23 Metal renderer on macOS, driven by the 2026 Steam Controller.
 Goal: a real-time Earth view (atmosphere, star skybox, Sun and Moon placed
 correctly for the current UTC). Current state: a lit, vertex-colored lat/lon
-sphere over a procedural starfield, rotated with the controller.
+sphere in a procedural star sky, with the camera orbiting it via the controller.
 
 ## Build and run
 
@@ -30,17 +30,20 @@ sphere over a procedural starfield, rotated with the controller.
 - Time: `std::chrono::system_clock` UTC → `astro::julian_date` →
   `astro::gmst_degrees` (UTC used as UT1). Earth rotation about +Z relative to
   the celestial frame is GMST.
-- Camera: on +X looking at the origin, +Z up (so view-right is +Y).
+- Camera: orbits the origin (quaternion `orbit` in `main.cpp`; at identity
+  it sits on +X with +Z up, so view-right is +Y). The planet stays in the
+  world frame (`planet_model`, identity until GMST rotation lands) and the
+  star sky is fixed in world space, so stars move as the camera orbits.
 - Clip depth 0..1, CCW front faces, sRGB drawable (shader outputs are linear).
 - Code style: the user's C++ style guide (`cpp-style-guide` skill).
 
 ## Controls
 
-- Right stick: continuous rotation (up to 180 deg/s, squared response).
+- Right stick: continuous camera orbit (up to 180 deg/s, squared response).
 - Right trackpad: detents. Each `2 / ticks_across_pad` of finger travel per
-  axis rotates exactly 1 deg and fires one haptic pulse on the right pad.
+  axis orbits exactly 1 deg and fires one haptic pulse on the right pad.
 - D-pad up/down: trackpad ticks across the pad (sensitivity), x1.25 per press.
-- A: reset orientation. Esc / Cmd-Q / close: quit.
+- A: reset the camera. Esc / Cmd-Q / close: quit.
 
 ## Roadmap
 

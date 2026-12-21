@@ -219,12 +219,12 @@ void Renderer::encode_scene(MTL::CommandBuffer* cmd, MTL::Texture* color_target,
     const float aspect = static_cast<float>(width) / static_cast<float>(height);
     const simd_float4x4 proj = math::perspective(params.fov_y_radians, aspect, 0.05f, 100.0f);
     const simd_float4x4 view =
-        math::look_at(params.camera_pos, simd_make_float3(0.0f, 0.0f, 0.0f), simd_make_float3(0.0f, 0.0f, 1.0f));
+        math::look_at(params.camera_pos, simd_make_float3(0.0f, 0.0f, 0.0f), params.camera_up);
     const simd_float4x4 view_proj = simd_mul(proj, view);
     const FrameUniforms uniforms{
         .view_proj = view_proj,
         .inv_view_proj = simd_inverse(view_proj),
-        .model = simd_matrix4x4(params.sphere_orientation),
+        .model = params.planet_model,
         .sun_dir = simd_make_float4(simd_normalize(params.sun_dir), 0.0f),
         .camera_pos = simd_make_float4(params.camera_pos, 1.0f),
     };
