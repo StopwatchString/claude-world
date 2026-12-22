@@ -1,5 +1,6 @@
 #include "app/annotations.h"
 #include "app/blasts.h"
+#include "app/countries.h"
 #include "app/horse.h"
 #include "app/surface_camera.h"
 #include "app/window.h"
@@ -49,22 +50,41 @@ constexpr double kPanelRefreshSeconds = 0.1;
 constexpr float kPanelMarginPoints = 12.0f; ///< matches the renderer's overlay margin
 constexpr std::string_view kEphemerisPath = "assets/de440s.bsp";
 constexpr std::string_view kElevationPath = "assets/etopo1_ice_g_i2.bin";
+constexpr std::string_view kCountriesPath = "assets/ne_10m_admin_0_countries"; ///< .shp and .dbf
 /// @brief Terrain exaggeration cycle for the View button (0 = sea-level sphere).
 constexpr double kTerrainLevels[] = {1.0, 2.0, 5.0, 10.0, 0.0};
 constexpr double kAimSpeed = 1.2;        ///< crosshair, screen halves per second at full stick
 constexpr float kHorseScale = 1.5f;      ///< the North Pole horse, ~4 m tall
 constexpr size_t kMaxEdits = 500;
 
+/// @brief What the on-screen panel shows, cycled with the Menu button.
+enum class PanelMode : int8_t {
+    Unset = 0,
+    Full,   ///< status and controls
+    Status, ///< status only
+    Hidden,
+    Size,
+};
+
+/// @brief Next panel mode in the Menu-button cycle.
+constexpr PanelMode next_panel(const PanelMode mode)
+{
+    return mode == PanelMode::Full     ? PanelMode::Status
+           : mode == PanelMode::Status ? PanelMode::Hidden
+                                       : PanelMode::Full;
+}
+
 /// @brief Per-frame scene state beyond the camera and the sky.
 struct SceneExtras {
     bool always_day;
     simd_float2 aim_ndc;
     bool aim_detached;
+    bool borders;     ///< country borders and names
     double now_s;     ///< app clock
     double shake_rad; ///< camera shake amplitude this frame
 };
 
-/// @brief Time per left-trackpad detent, selected with the D-pad.
+/// @brief Time per left-trackpad detent, cycled with D-pad left.
 struct TimeStep {
     std::chrono::seconds size;
     std::string_view label;
@@ -85,10 +105,11 @@ struct Options {
     std::optional<std::chrono::system_clock::time_point> utc;
     std::optional<app::SurfaceCamera> camera;
     render::GridMode grid;
-    bool help;
+    PanelMode panel;
     bool labels;
     bool sky_markers;
     double terrain; ///< exaggeration, 0 = off
+    bool borders;
     bool always_day;
     simd_float2 aim;                  ///< --aim: crosshair position (NDC)
     std::optional<app::Weapon> fire;  ///< --fire: set one off at the crosshair (capture)
@@ -109,7 +130,7 @@ std::optional<std::chrono::system_clock::time_point> parse_utc(const std::string
 
 /// @brief Parses: [--capture out.png] [--utc ISO] [--view lat lon range_km heading tilt]
 ///        [--grid off|degrees|dms] [--no-help] [--no-labels] [--no-markers]
-///        [--terrain exaggeration].
+///        [--terrain exaggeration] [--borders].
 std::optional<Options> parse_options(const int argc, const char* const argv[])
 {
     Options options{.capture_path = std::nullopt,
@@ -117,10 +138,11 @@ std::optional<Options> parse_options(const int argc, const char* const argv[])
                     .utc = std::nullopt,
                     .camera = std::nullopt,
                     .grid = render::GridMode::Off,
-                    .help = true,
+                    .panel = PanelMode::Full,
                     .labels = true,
                     .sky_markers = true,
                     .terrain = 1.0,
+                    .borders = false,
                     .always_day = false,
                     .aim = simd_make_float2(0.0f, 0.0f),
                     .fire = std::nullopt,
@@ -150,11 +172,15 @@ std::optional<Options> parse_options(const int argc, const char* const argv[])
         } else if (arg == "--bench") {
             options.bench = true;
         } else if (arg == "--no-help") {
-            options.help = false;
+            options.panel = PanelMode::Status;
+        } else if (arg == "--no-panel") {
+            options.panel = PanelMode::Hidden;
         } else if (arg == "--no-labels") {
             options.labels = false;
         } else if (arg == "--no-markers") {
             options.sky_markers = false;
+        } else if (arg == "--borders") {
+            options.borders = true;
         } else if (arg == "--always-day") {
             options.always_day = true;
         } else if (arg == "--aim" && i + 2 < argc) {
@@ -308,6 +334,7 @@ render::FrameParams make_frame_params(const app::SurfaceCamera& camera, const as
                                        static_cast<float>(horse.spin.z)),
         .horse_char = static_cast<float>(horse.char_amount),
         .time_seconds = static_cast<float>(std::fmod(extras.now_s, 3600.0)),
+        .borders = extras.borders,
     };
 }
 
@@ -323,9 +350,11 @@ struct PanelState {
     double fps;
     geo::LatLon subsolar;
     geo::LatLon sublunar;
-    bool help;
+    PanelMode mode;
     bool labels;
     bool sky_markers;
+    bool borders;
+    bool have_borders;     ///< country data loaded
     double terrain;        ///< exaggeration, 0 = off
     bool have_terrain;     ///< elevation data loaded
     double clearance_km;   ///< camera height above the ground below it
@@ -370,6 +399,10 @@ std::vector<ui::PanelLine> panel_lines(const PanelState& s)
                                      text, false});
     lines.emplace_back(ui::PanelLine{std::format("Grid    {}   labels {}", grid, s.labels ? "on" : "off"), text,
                                      false});
+    lines.emplace_back(ui::PanelLine{std::format("Borders {}", !s.have_borders ? "no country data (scripts/fetch-assets.sh)"
+                                                             : s.borders    ? "on"
+                                                                            : "off"),
+                                     text, false});
     lines.emplace_back(ui::PanelLine{std::format("Sky     Sun/Moon highlights {}   pad {} ticks", 
                                                  s.sky_markers ? "on" : "off", s.ticks_across_pad),
                                      text, false});
@@ -389,8 +422,8 @@ std::vector<ui::PanelLine> panel_lines(const PanelState& s)
     lines.emplace_back(ui::PanelLine{std::format("Status  controller {}   {:.0f} fps",
                                                  s.connected ? "connected" : "not found", s.fps),
                                      dim, false});
-    if (!s.help) {
-        lines.emplace_back(ui::PanelLine{"Menu ≡  show controls", dim, false});
+    if (s.mode != PanelMode::Full) {
+        lines.emplace_back(ui::PanelLine{"Menu ≡  hide this panel, again for controls", dim, false});
         return lines;
     }
     lines.emplace_back(ui::PanelLine{"", text, false});
@@ -398,7 +431,8 @@ std::vector<ui::PanelLine> panel_lines(const PanelState& s)
     lines.emplace_back(ui::PanelLine{"R stick / R pad   pan the focus (pad: 1 tick = 1 step)", text, false});
     lines.emplace_back(ui::PanelLine{"L stick           orbit focus: ←→ heading, ↑↓ tilt", text, false});
     lines.emplace_back(ui::PanelLine{"Triggers          zoom: R in, L out", text, false});
-    lines.emplace_back(ui::PanelLine{"L pad ←→          time; D-pad ←→ time step", text, false});
+    lines.emplace_back(ui::PanelLine{"L pad ←→          time; D-pad ← time step size", text, false});
+    lines.emplace_back(ui::PanelLine{"D-pad →           country borders and names", text, false});
     lines.emplace_back(ui::PanelLine{"D-pad ↑↓          pad sensitivity", text, false});
     lines.emplace_back(ui::PanelLine{"Y   grid  off → degrees → + minutes + seconds", text, false});
     lines.emplace_back(ui::PanelLine{"X   north up, look straight down", text, false});
@@ -409,9 +443,17 @@ std::vector<ui::PanelLine> panel_lines(const PanelState& s)
     lines.emplace_back(ui::PanelLine{"L pad ↓↑  undo / redo craters", text, false});
     lines.emplace_back(ui::PanelLine{"L3  always day   R3  north lock", text, false});
     lines.emplace_back(ui::PanelLine{"A   reset view      B   back to live time", text, false});
-    lines.emplace_back(ui::PanelLine{"≡   hide this help  Esc quit", text, false});
+    lines.emplace_back(ui::PanelLine{"≡   hide controls, then this panel   Esc quit", text, false});
     lines.emplace_back(ui::PanelLine{"Grid colors: degrees white, minutes cyan, seconds pink, 0° gold", dim, false});
     return lines;
+}
+
+/// @brief Renders the panel; an empty image when it is hidden.
+render::RgbaImage panel_image_for(const PanelState& s, const float scale)
+{
+    if (s.mode == PanelMode::Hidden)
+        return render::RgbaImage{.width = 0, .height = 0, .pixels = {}};
+    return ui::render_panel(panel_lines(s), scale);
 }
 
 /// @brief World direction of the view ray through the crosshair.
@@ -428,17 +470,19 @@ simd_double3 aim_direction(const render::FrameParams& frame, const app::Viewport
 /// @brief What to annotate, keeping labels clear of the panel.
 app::AnnotationSettings annotation_settings(const app::SurfaceCamera& camera, const app::Terrain& terrain,
                                             const PanelState& panel, const render::RgbaImage& panel_image,
-                                            const app::Viewport& viewport, const render::FrameParams& frame)
+                                            const app::Viewport& viewport, const render::FrameParams& frame,
+                                            const std::span<const app::CountryLabel> countries)
 {
     const float margin = kPanelMarginPoints * viewport.scale;
     std::vector<app::ScreenRect> reserved;
     reserved.reserve(1);
-    reserved.emplace_back(app::ScreenRect{
-        .x0 = 0.0f,
-        .y0 = 0.0f,
-        .x1 = margin + static_cast<float>(panel_image.width),
-        .y1 = margin + static_cast<float>(panel_image.height),
-    });
+    if (panel_image.width > 0)
+        reserved.emplace_back(app::ScreenRect{
+            .x0 = 0.0f,
+            .y0 = 0.0f,
+            .x1 = margin + static_cast<float>(panel_image.width),
+            .y1 = margin + static_cast<float>(panel_image.height),
+        });
     return app::AnnotationSettings{
         .grid_labels = panel.labels,
         .sky_markers = panel.sky_markers,
@@ -450,6 +494,7 @@ app::AnnotationSettings annotation_settings(const app::SurfaceCamera& camera, co
             .text = frame.horse_char > 0.0f ? "North Pole horse (it's fine)" : "North Pole horse",
             .color = simd_make_float4(1.0f, 0.78f, 0.55f, 1.0f),
         }},
+        .countries = countries,
     };
 }
 
@@ -462,9 +507,9 @@ int main(const int argc, const char* const argv[])
     const std::optional<Options> options = parse_options(argc, argv);
     if (!options) {
         std::cerr << "usage: world-renderer [--capture out.png] [--utc YYYY-MM-DDTHH:MM:SSZ] "
-                     "[--view lat lon range_km heading_deg tilt_deg] [--grid off|degrees|dms] [--no-help] "
+                     "[--view lat lon range_km heading_deg tilt_deg] [--grid off|degrees|dms] [--no-help] [--no-panel] "
                      "[--no-labels] [--no-markers] [--terrain 0|1|2|5|10]\n"
-                     "       [--always-day] [--aim x y] [--fire charge|nuke] [--blast-age seconds]\n";
+                     "       [--borders] [--always-day] [--aim x y] [--fire charge|nuke] [--blast-age seconds]\n";
         return 2;
     }
 
@@ -490,6 +535,17 @@ int main(const int argc, const char* const argv[])
     const std::optional<geo::ElevationMap> elevation = geo::ElevationMap::load_etopo1(std::string(kElevationPath));
     if (elevation && !renderer->set_elevation(*elevation))
         return 1;
+    // So are country borders.
+    const std::optional<app::Countries> countries = app::load_countries(std::string(kCountriesPath), elevation ? &*elevation : nullptr);
+    if (countries) {
+        if (!renderer->set_borders(countries->borders, countries->colors))
+            return 1;
+        renderer->set_label_atlas(countries->label_atlas);
+    }
+    const auto country_labels = [&countries](const bool shown) {
+        return shown && countries ? std::span<const app::CountryLabel>(countries->labels)
+                                  : std::span<const app::CountryLabel>();
+    };
     app::EditTimeline timeline{.edits = {}, .applied = 0};
     timeline.edits.reserve(kMaxEdits);
     app::Terrain terrain{.map = elevation ? &*elevation : nullptr, .exaggeration = options->terrain, .craters = {}};
@@ -507,6 +563,7 @@ int main(const int argc, const char* const argv[])
         .always_day = options->always_day,
         .aim_ndc = options->aim,
         .aim_detached = simd_length(options->aim) > 0.0f,
+        .borders = options->borders,
         .now_s = 0.0,
         .shake_rad = 0.0,
     };
@@ -523,9 +580,11 @@ int main(const int argc, const char* const argv[])
         .fps = 0.0,
         .subsolar = subsolar,
         .sublunar = geo::from_vector(sky->moon_km),
-        .help = options->help,
+        .mode = options->panel,
         .labels = options->labels,
         .sky_markers = options->sky_markers,
+        .borders = options->borders,
+        .have_borders = countries.has_value(),
         .terrain = options->terrain,
         .have_terrain = elevation.has_value(),
         .clearance_km = app::camera_clearance_km(initial, terrain),
@@ -565,13 +624,14 @@ int main(const int argc, const char* const argv[])
             extras.now_s = options->blast_age;
             panel.edits_applied = panel.edits_total = 1;
         }
-        const render::RgbaImage panel_image = ui::render_panel(panel_lines(panel), scale);
+        const render::RgbaImage panel_image = panel_image_for(panel, scale);
         const ui::GlyphAtlas atlas = ui::build_glyph_atlas(scale);
         renderer->set_overlay(panel_image);
         renderer->set_glyph_atlas(atlas.image);
         const render::FrameParams frame = make_frame_params(initial, *sky, options->grid, terrain, extras);
         render::Annotations notes = app::build_annotations(
-            frame, viewport, annotation_settings(initial, terrain, panel, panel_image, viewport, frame), atlas);
+            frame, viewport, annotation_settings(initial, terrain, panel, panel_image, viewport, frame,
+                                                  country_labels(extras.borders)), atlas);
         for (const app::Blast& blast : capture_blasts) {
             std::vector<render::MarkerQuad> fx = app::blast_markers(blast, frame, viewport);
             notes.markers.insert(notes.markers.begin(), fx.begin(), fx.end());
@@ -590,7 +650,7 @@ int main(const int argc, const char* const argv[])
 
     app::SurfaceCamera camera = initial;
     render::GridMode grid = options->grid;
-    bool help = options->help;
+    PanelMode panel_mode = options->panel;
     bool labels = options->labels;
     bool sky_markers = options->sky_markers;
     ui::GlyphAtlas atlas{};
@@ -618,18 +678,22 @@ int main(const int argc, const char* const argv[])
         last = now;
 
         const input::FrameInput in = input.update(static_cast<float>(dt));
-        time_step = std::clamp(time_step + in.time_scale_change, 0, kTimeStepCount - 1);
+        time_step = (time_step + in.time_scale_change) % kTimeStepCount;
         if (in.live_time)
             clock_offset = std::chrono::system_clock::duration::zero();
         clock_offset += kTimeSteps[time_step].size * in.time_steps;
         if (in.cycle_grid)
             grid = next_grid(grid);
-        if (in.toggle_help)
-            help = !help;
+        if (in.cycle_panel) {
+            panel_mode = next_panel(panel_mode);
+            panel_timer = kPanelRefreshSeconds; // redraw it now
+        }
         if (in.toggle_grid_labels)
             labels = !labels;
         if (in.toggle_sky_markers)
             sky_markers = !sky_markers;
+        if (in.toggle_borders)
+            extras.borders = !extras.borders;
         extras.now_s += dt;
         if (in.toggle_always_day)
             extras.always_day = !extras.always_day;
@@ -742,9 +806,11 @@ int main(const int argc, const char* const argv[])
                 .fps = fps,
                 .subsolar = geo::from_vector(sky->sun_km),
                 .sublunar = geo::from_vector(sky->moon_km),
-                .help = help,
+                .mode = panel_mode,
                 .labels = labels,
                 .sky_markers = sky_markers,
+                .borders = extras.borders,
+                .have_borders = countries.has_value(),
                 .terrain = terrain.exaggeration,
                 .have_terrain = elevation.has_value(),
                 .clearance_km = app::camera_clearance_km(camera, terrain),
@@ -754,7 +820,7 @@ int main(const int argc, const char* const argv[])
                 .north_lock = north_lock,
                 .aim_detached = extras.aim_detached,
             };
-            panel_image = ui::render_panel(panel_lines(panel), scale);
+            panel_image = panel_image_for(panel, scale);
             renderer->set_overlay(panel_image);
         }
         if (atlas.scale != scale) {
@@ -764,7 +830,10 @@ int main(const int argc, const char* const argv[])
 
         const render::FrameParams frame = make_frame_params(camera, *sky, grid, terrain, extras);
         render::Annotations notes =
-            app::build_annotations(frame, viewport, annotation_settings(camera, terrain, panel, panel_image, viewport, frame), atlas);
+            app::build_annotations(frame, viewport,
+                                   annotation_settings(camera, terrain, panel, panel_image, viewport, frame,
+                                                       country_labels(extras.borders)),
+                                   atlas);
         for (const app::Blast& blast : blasts) {
             std::vector<render::MarkerQuad> fx = app::blast_markers(blast, frame, viewport);
             notes.markers.insert(notes.markers.begin(), fx.begin(), fx.end());

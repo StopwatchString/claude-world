@@ -1,6 +1,8 @@
 #ifndef WORLD_RENDERER_APP_ANNOTATIONS_H
 #define WORLD_RENDERER_APP_ANNOTATIONS_H
 
+#include "app/countries.h"
+#include "app/country_labels.h"
 #include "app/surface_camera.h"
 #include "geo/geo.h"
 #include "render/renderer.h"
@@ -9,25 +11,11 @@
 #include <simd/simd.h>
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
 namespace app {
-
-/// @brief Screen size and scale the annotations are laid out for.
-struct Viewport {
-    uint32_t width;  ///< pixels
-    uint32_t height; ///< pixels
-    float scale;     ///< pixels per point
-};
-
-/// @brief An axis-aligned screen rectangle in pixels (top-left origin).
-struct ScreenRect {
-    float x0;
-    float y0;
-    float x1;
-    float y1;
-};
 
 /// @brief A label pinned to a point in the world.
 struct WorldLabel {
@@ -44,6 +32,7 @@ struct AnnotationSettings {
     Terrain terrain;   ///< labels and ground markers sit on the ground
     std::vector<ScreenRect> reserved; ///< keep labels out of these (e.g. the panel)
     std::vector<WorldLabel> world_labels; ///< shown with the sky markers
+    std::span<const CountryLabel> countries; ///< names to show, most important first; empty = none
 };
 
 /// @brief A projected point: pixels (y down) and whether it is in front of

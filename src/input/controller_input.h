@@ -19,13 +19,13 @@ struct FrameInput {
     int32_t pad_steps_x; ///< right trackpad detents crossed this frame
     int32_t pad_steps_y;
     int32_t time_steps;  ///< left trackpad detents along x (+ = forward in time)
-    int32_t time_scale_change; ///< D-pad right/left: +1 / -1 larger/smaller time step
+    int32_t time_scale_change; ///< D-pad left: 1 = next time step size
     float zoom;          ///< right trigger - left trigger, -1..1 (+ = closer)
     bool reset;          ///< A: restore the initial camera
     bool live_time;      ///< B: jump back to the live UTC clock
     bool cycle_grid;     ///< Y: grid off / degrees / degrees + minutes + seconds
     bool level_view;     ///< X: heading north, look straight down
-    bool toggle_help;    ///< Menu: show/hide the controls legend
+    bool cycle_panel;    ///< Menu: status + controls / status only / no panel
     bool toggle_sky_markers; ///< left bumper: Sun/Moon highlights
     bool toggle_grid_labels; ///< right bumper: lat/long labels
     bool cycle_terrain;      ///< View button: terrain exaggeration 1x/2x/5x/10x/off
@@ -37,6 +37,7 @@ struct FrameInput {
     bool fly_to_aim;         ///< L5: move the focus to the crosshair
     bool toggle_always_day;  ///< left stick click
     bool toggle_north_lock;  ///< right stick click
+    bool toggle_borders;     ///< D-pad right: country borders and names
     int32_t edit_steps;      ///< left pad up/down detents: + redo, - undo
 };
 
@@ -54,8 +55,9 @@ struct PadDetents {
 /// one haptic tick on that pad, so every click you feel is one step.
 /// Right stick and right trackpad: pan the focus. Left stick: heading/tilt.
 /// Left trackpad left/right: time. Triggers: zoom. D-pad up/down: ticks
-/// across the pad (sensitivity); D-pad left/right: time step size.
-/// A: reset camera; B: live time; X: level view; Y: grid; Menu: help;
+/// across the pad (sensitivity); D-pad left: time step size; D-pad right:
+/// country borders and names.
+/// A: reset camera; B: live time; X: level view; Y: grid; Menu: panel;
 /// left bumper: Sun/Moon highlights; right bumper: grid labels; View:
 /// terrain exaggeration; R4/R5: charge/nuke; hold L4: aim; L5: fly to the
 /// crosshair; stick clicks: always-day / north lock; left pad up/down:

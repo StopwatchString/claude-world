@@ -23,7 +23,7 @@ DEPS := $(OBJS:.o=.d)
 SC_LIB := $(SC_DIR)/build/libsc.a
 
 # Code under test: no Metal, AppKit or controller dependencies.
-TEST_SRCS := src/geo/geo.cpp src/geo/dms.cpp src/geo/elevation.cpp src/astro/time.cpp src/astro/spk.cpp src/astro/frames.cpp \
+TEST_SRCS := src/geo/geo.cpp src/geo/dms.cpp src/geo/elevation.cpp src/geo/country_shapes.cpp src/geo/borders.cpp src/astro/time.cpp src/astro/spk.cpp src/astro/frames.cpp \
 	src/astro/sun_moon.cpp src/app/surface_camera.cpp src/app/terrain.cpp src/app/horse.cpp tests/tests.cpp
 TEST_OBJS := $(TEST_SRCS:%.cpp=$(BUILD)/test-obj/%.o)
 

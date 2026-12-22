@@ -13,7 +13,8 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
 
 - First, once per checkout: `scripts/fetch-assets.sh` (≈65 MB into `assets/`,
   gitignored): JPL `de440s.bsp`, Blue Marble `earth_day_MM.jpg`, Black Marble
-  `earth_night.jpg`, NOAA ETOPO1 ground heights `etopo1_ice_g_i2.bin`
+  `earth_night.jpg`, Natural Earth country outlines
+  `ne_10m_admin_0_countries.shp/.dbf` (optional), NOAA ETOPO1 ground heights `etopo1_ice_g_i2.bin`
   (≈320 MB download, 467 MB unpacked; optional: without it the Earth is a
   sea-level sphere). `scripts/fetch-assets.sh --hires` adds the 21600x10800
   months (`earth_day_MM_hires.jpg`, ≈340 MB total, 2 km/pixel), which the app
@@ -23,7 +24,7 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
   astro, and DE440s vs JPL Horizons reference values; skipped without assets).
 - `build/world-renderer [--capture out.png] [--bench] [--utc
   2026-12-21T17:00:00Z] [--view lat lon range_km heading_deg tilt_deg]
-  [--grid off|degrees|dms] [--no-help] [--no-labels] [--no-markers]
+  [--grid off|degrees|dms] [--borders] [--no-help] [--no-panel] [--no-labels] [--no-markers]
   [--terrain 0|1|2|5|10] [--always-day] [--aim x y] [--fire charge|nuke]
   [--blast-age s]`. `--fire` sets one off at the crosshair (`--aim`, NDC)
   and captures `--blast-age` seconds later. `--capture` renders one 2560x1600
@@ -66,6 +67,19 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
   filters heights exactly (not by hardware) when a sample spans 2+ pixels,
   and lights slopes from the height gradient. `app::Terrain` carries the
   map, the exaggeration (View button: 1x/2x/5x/10x/off) and the craters.
+- Country borders: `geo::build_border_map` merges the Natural Earth outlines
+  into unique segments that know the country on each side, at 5 levels of
+  detail (chains between junctions are simplified once, so neighbours stay
+  joined), listed per lat/long grid cell. The scene shader finds the nearest
+  segment to each ground pixel, in screen pixels on the ground's plane, and
+  uses the color of the side it is on: no line geometry, so nothing overlaps
+  or clips into terrain. Positions are fixed-point offsets from the point
+  below the camera (steady at street level).
+- Country names (`src/app/country_labels.cpp`), every frame on the CPU: the
+  outlines are clipped to the view and the name goes on the centroid of the
+  visible part. Every sovereign country in view must be named: crowded names
+  shrink, then move, with a leader line. Only `CountryLabel::minor` specks may
+  be dropped. Text is a distance-field atlas (`src/ui/label_atlas.cpp`).
 - Craters (`src/app/terrain.cpp`, `app::Crater`): analytic bowl + rim
   offsets on top of the height field, same profile on CPU and GPU; the
   ground never goes below sea level. They live in an `app::EditTimeline`
@@ -118,13 +132,15 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
 - Triggers: zoom (right in, left out).
 - Y: grid off → degrees → degrees + arc-minutes (cyan) + arc-seconds (pink);
   levels fade in by on-screen spacing. Equator/prime meridian gold.
-- X: north up, look straight down. Menu: show/hide the controls list.
+- X: north up, look straight down. Menu: panel with status + controls →
+  status only → hidden.
 - View: terrain exaggeration 1x → 2x → 5x → 10x → off.
 - Left bumper: Sun/Moon highlights. Right bumper: grid labels (shown while
   the grid is on).
 - Left trackpad left/right: time, one step per detent (haptic tick on the
-  left pad). D-pad left/right: step size (1 min .. 30 days, default 10 min).
+  left pad). D-pad left: cycles the step size (1 min .. 30 days, default 10 min).
   B: back to live time. Crossing a month swaps in that month's Blue Marble.
+- D-pad right: country borders and names.
 - D-pad up/down: trackpad ticks across the pad (sensitivity), x1.25 per press.
 - A: reset the camera. Esc / Cmd-Q / close: quit.
 - R4: demolition charge, R5: tactical nuke, both at the crosshair (rumble).

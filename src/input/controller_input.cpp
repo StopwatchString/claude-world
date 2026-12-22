@@ -70,7 +70,7 @@ FrameInput ControllerInput::update(const float dt_seconds)
                    .live_time = false,
                    .cycle_grid = false,
                    .level_view = false,
-                   .toggle_help = false,
+                   .cycle_panel = false,
                    .toggle_sky_markers = false,
                    .toggle_grid_labels = false,
                    .cycle_terrain = false,
@@ -82,6 +82,7 @@ FrameInput ControllerInput::update(const float dt_seconds)
                    .fly_to_aim = false,
                    .toggle_always_day = false,
                    .toggle_north_lock = false,
+                   .toggle_borders = false,
                    .edit_steps = 0};
 
     if (!m_controller) {
@@ -122,13 +123,12 @@ FrameInput ControllerInput::update(const float dt_seconds)
     // Buttons.
     out.reset = pressed(state.buttons, m_prev_buttons, sc::Button::A);
     out.live_time = pressed(state.buttons, m_prev_buttons, sc::Button::B);
-    if (pressed(state.buttons, m_prev_buttons, sc::Button::DpadRight))
-        out.time_scale_change += 1;
+    out.toggle_borders = pressed(state.buttons, m_prev_buttons, sc::Button::DpadRight);
     if (pressed(state.buttons, m_prev_buttons, sc::Button::DpadLeft))
-        out.time_scale_change -= 1;
+        out.time_scale_change = 1;
     out.cycle_grid = pressed(state.buttons, m_prev_buttons, sc::Button::Y);
     out.level_view = pressed(state.buttons, m_prev_buttons, sc::Button::X);
-    out.toggle_help = pressed(state.buttons, m_prev_buttons, sc::Button::Menu);
+    out.cycle_panel = pressed(state.buttons, m_prev_buttons, sc::Button::Menu);
     out.toggle_sky_markers = pressed(state.buttons, m_prev_buttons, sc::Button::LeftShoulder);
     out.toggle_grid_labels = pressed(state.buttons, m_prev_buttons, sc::Button::RightShoulder);
     out.cycle_terrain = pressed(state.buttons, m_prev_buttons, sc::Button::Select);

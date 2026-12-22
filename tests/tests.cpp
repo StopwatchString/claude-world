@@ -5,6 +5,8 @@
 #include "astro/spk.h"
 #include "astro/sun_moon.h"
 #include "astro/time.h"
+#include "geo/borders.h"
+#include "geo/country_shapes.h"
 #include "geo/geo.h"
 #include "app/horse.h"
 #include "app/surface_camera.h"
@@ -13,13 +15,16 @@
 
 #include <simd/simd.h>
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <format>
 #include <iostream>
 #include <optional>
+#include <set>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -284,6 +289,76 @@ void test_horse()
     expect_g("undo saves the horse", app::horse_state(sea, 60.0, 1.0).alive);
 }
 
+/// @brief A square ring, clockwise (the country is on the right).
+std::vector<geo::LatLon> square(const double lat, const double lon, const double size)
+{
+    return {{lat, lon}, {lat + size, lon}, {lat + size, lon + size}, {lat, lon + size}, {lat, lon}};
+}
+
+/// @brief Distinct segments of one level.
+std::set<std::array<uint32_t, 5>> level_segments(const geo::BorderMap& map, const size_t level)
+{
+    const geo::BorderLevel& grid = map.levels[level];
+    std::set<std::array<uint32_t, 5>> out;
+    for (uint32_t i = map.cell_starts[grid.first_cell]; i < map.cell_starts[grid.first_cell + grid.columns * grid.rows]; ++i) {
+        const geo::BorderSegment& s = map.segments[i];
+        out.insert({static_cast<uint32_t>(s.lon0), static_cast<uint32_t>(s.lat0), static_cast<uint32_t>(s.lon1),
+                    static_cast<uint32_t>(s.lat1), s.countries});
+    }
+    return out;
+}
+
+void test_borders()
+{
+    expect_g("angle units wrap", geo::to_angle_units(180.0) == geo::to_angle_units(-180.0));
+
+    // Two squares side by side: 7 lines, the shared one stored once with both.
+    std::vector<geo::CountryShape> pair;
+    pair.reserve(2);
+    pair.emplace_back(geo::CountryShape{"West", true, {square(10.0, 10.0, 10.0)}});
+    pair.emplace_back(geo::CountryShape{"East", true, {square(10.0, 20.0, 10.0)}});
+    const geo::BorderMap map = geo::build_border_map(pair);
+    expect_g("neighbours", map.neighbours.size() == 1);
+    for (size_t level = 0; level < map.levels.size(); ++level) {
+        const std::set<std::array<uint32_t, 5>> segments = level_segments(map, level);
+        int32_t shared = 0;
+        for (const std::array<uint32_t, 5>& s : segments)
+            shared += (s[4] >> 16) != 0 && (s[4] & 0xffff) != 0 ? 1 : 0;
+        expect_g(std::format("7 lines at level {}", level), segments.size() == 7);
+        expect_g(std::format("1 shared line at level {}", level), shared == 1);
+    }
+
+    const std::optional<std::vector<geo::CountryShape>> world =
+        geo::load_country_shapes("assets/ne_10m_admin_0_countries");
+    if (!world) {
+        std::cout << "skipping country tests (no assets)\n";
+        return;
+    }
+    expect_g("country count", world->size() > 200);
+    const geo::BorderMap borders = geo::build_border_map(*world);
+    for (size_t level = 0; level < borders.levels.size(); ++level) {
+        // Every country stays on the map, and no line is stored in both
+        // directions (which would draw two countries over each other).
+        const std::set<std::array<uint32_t, 5>> segments = level_segments(borders, level);
+        std::set<uint32_t> seen;
+        size_t doubled = 0;
+        for (const std::array<uint32_t, 5>& s : segments) {
+            seen.insert(s[4] >> 16);
+            seen.insert(s[4] & 0xffff);
+            const std::set<std::array<uint32_t, 5>>::const_iterator back =
+                segments.lower_bound({s[2], s[3], s[0], s[1], 0});
+            if (back != segments.end() && (*back)[0] == s[2] && (*back)[1] == s[3] && (*back)[2] == s[0] &&
+                (*back)[3] == s[1])
+                ++doubled;
+        }
+        seen.erase(0);
+        std::cout << std::format("borders level {}: {} segments, {} countries, {} doubled\n", level, segments.size(),
+                                 seen.size(), doubled);
+        expect_g(std::format("all countries at level {}", level), seen.size() == world->size());
+        expect_g(std::format("no doubled lines at level {}", level), doubled == 0);
+    }
+}
+
 int main()
 {
     test_geo();
@@ -293,6 +368,7 @@ int main()
     test_terrain();
     test_craters();
     test_horse();
+    test_borders();
     test_ephemeris();
     if (g_failures == 0)
         std::cout << "all tests passed\n";

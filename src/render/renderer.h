@@ -5,12 +5,14 @@
 #include "Metal/Metal.hpp"
 #include "QuartzCore/QuartzCore.hpp"
 
+#include "geo/borders.h"
 #include "geo/elevation.h"
 
 #include <simd/simd.h>
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -37,6 +39,19 @@ struct SceneUniforms {
 
 /// @brief Most craters sent to the GPU per frame (the visible ones).
 constexpr uint32_t kMaxGpuCraters = 32;
+
+/// @brief Per-frame constants for country borders. Layout matches
+///        `BorderUniforms` in the shader.
+struct BorderUniforms {
+    simd_int4 origin;  ///< point below the camera: lon, lat (geo::to_angle_units); z = levels, 0 = borders off
+    simd_float4 east;  ///< local axes at that point; w = line half width (pixels)
+    simd_float4 north; ///< w = camera distance from the Earth's centre (km)
+    simd_float4 up;    ///< w = cos(latitude)
+    simd_float4 style; ///< x = reach of the tint inside a border (pixels)
+};
+
+/// @brief Reach of the label atlas' distance field around a glyph's edge.
+constexpr float kLabelSpreadTexels = 12.0f;
 
 /// @brief Grid display mode.
 enum class GridMode : int8_t {
@@ -86,6 +101,7 @@ struct FrameParams {
     simd_float3 horse_spin;     ///< rotation axis * angle (radians), world frame
     float horse_char;           ///< 0 pristine .. 1 burnt
     float time_seconds;         ///< animation clock
+    bool borders;               ///< draw country borders (needs set_borders())
 };
 
 /// @brief A CPU-side RGBA8 image, premultiplied alpha, sRGB, top row first.
@@ -118,6 +134,7 @@ enum class MarkerShape : int8_t {
     Arrow,  ///< filled triangle pointing along `angle`
     Puff,   ///< soft smoke disc, lit from above
     Glow,   ///< additive radial glow; style.z = intensity
+    Line,   ///< straight line through the centre along `angle`, `radius` to each side
     Size,
 };
 
@@ -132,6 +149,7 @@ constexpr std::string_view enum_to_string(const MarkerShape shape)
     case MarkerShape::Arrow: return "arrow";
     case MarkerShape::Puff: return "puff";
     case MarkerShape::Glow: return "glow";
+    case MarkerShape::Line: return "line";
     case MarkerShape::Size: break;
     }
     return "size";
@@ -159,6 +177,7 @@ struct MarkerQuad {
 /// @brief Screen-space annotations drawn over the scene each frame.
 struct Annotations {
     std::vector<MarkerQuad> markers;
+    std::vector<GlyphQuad> labels; ///< from the label atlas, drawn under `glyphs`
     std::vector<GlyphQuad> glyphs;
 };
 
@@ -191,6 +210,14 @@ public:
     /// @brief Uploads ground heights for terrain rendering.
     /// @return false if the texture cannot be created.
     [[nodiscard]] bool set_elevation(const geo::ElevationMap& map);
+
+    /// @brief Uploads country borders.
+    /// @param colors Linear RGB, one per country.
+    /// @return false if the buffers cannot be created.
+    [[nodiscard]] bool set_borders(const geo::BorderMap& map, std::span<const simd_float3> colors);
+
+    /// @brief Replaces the distance-field atlas used by Annotations::labels.
+    void set_label_atlas(const AlphaImage& atlas);
 
     /// @brief Replaces the glyph atlas used by annotation text.
     void set_glyph_atlas(const AlphaImage& atlas);
@@ -234,7 +261,14 @@ private:
     NS::SharedPtr<MTL::RenderPipelineState> m_overlay_pipeline;
     NS::SharedPtr<MTL::RenderPipelineState> m_marker_pipeline;
     NS::SharedPtr<MTL::RenderPipelineState> m_glyph_pipeline;
+    NS::SharedPtr<MTL::RenderPipelineState> m_label_pipeline;
     NS::SharedPtr<MTL::Texture> m_glyph_atlas;
+    NS::SharedPtr<MTL::Texture> m_label_atlas;
+    NS::SharedPtr<MTL::Buffer> m_border_levels;
+    NS::SharedPtr<MTL::Buffer> m_border_cells;
+    NS::SharedPtr<MTL::Buffer> m_border_segments;
+    NS::SharedPtr<MTL::Buffer> m_border_colors; ///< entry 0 = no country (transparent)
+    int32_t m_border_level_count = 0;
     NS::SharedPtr<MTL::Texture> m_height;
     NS::SharedPtr<MTL::Texture> m_height_max; ///< 1-degree dilated maxima (march acceleration)
     float m_max_height_km = 0.0f;

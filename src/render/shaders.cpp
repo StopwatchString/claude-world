@@ -681,6 +681,142 @@ float grid_level(float lat_d, float lon_d, float w_lat, float w_lon, float step)
     return vis * max(grid_line(lat_d, step, w_lat), grid_line(lon_d, step, w_lon));
 }
 
+// ------------------------------------------------------------ country borders
+// Each pixel finds the nearest border and which side of it it is on, and
+// takes that side's color: neighbours split the line down the middle and
+// cannot overlap. Distances are measured in screen pixels on the plane of the
+// ground under the pixel, so lines lie on the terrain at an even width.
+
+struct BorderUniforms {
+    int4 origin;  // point below the camera: lon, lat (2^32 units per turn); z = levels, 0 = off
+    float4 east;  // local axes there; w = line half width (pixels)
+    float4 north; // w = camera distance from the Earth's centre (km)
+    float4 up;    // w = cos(latitude)
+    float4 style; // x = reach of the tint inside a border (pixels)
+};
+
+struct BorderLevel {
+    float margin_deg;
+    float cell_deg;
+    uint columns;
+    uint rows;
+    uint first_cell;
+};
+
+struct BorderSegment {
+    int lon0;
+    int lat0;
+    int lon1;
+    int lat1;
+    uint countries; // right | left << 16
+};
+
+float2 angle_offset(int lon, int lat, int2 origin)
+{
+    // Unsigned subtraction wraps, so the antimeridian needs no special case.
+    return float2(as_type<int2>(uint2(as_type<uint>(lon), as_type<uint>(lat)) - as_type<uint2>(origin)));
+}
+
+// Border color (premultiplied) at the ground point ro + rd * t with surface
+// normal `ground_n`. drdx/drdy: change of rd per pixel.
+float4 country_border(constant BorderUniforms& b, const device BorderLevel* levels, const device uint* cells,
+                      const device BorderSegment* segments, const device float4* colors, float3 ro, float3 rd,
+                      float t, float3 ground_n, float3 drdx, float3 drdy)
+{
+    const float kUnit = 2.0 * kPi / 4294967296.0;
+    const float half_px = b.east.w;
+
+    // Position as an offset from the point below the camera: exact close up,
+    // where 32-bit world coordinates are only good to half a metre.
+    const float3 d = rd * t;
+    const float sin0 = b.up.z;
+    const float cos0 = b.up.w;
+    const float e = dot(d, b.east.xyz);
+    const float n = dot(d, b.north.xyz);
+    const float r = b.north.w + dot(d, b.up.xyz);
+    const float axis0 = r * cos0 - n * sin0;    // from the polar axis, along the camera's meridian
+    const float axis = length(float2(e, axis0));
+    const float bulge = e * e / max(axis + abs(axis0), 1e-6) + max(-2.0 * axis0, 0.0); // axis - axis0
+    const float2 here = float2(atan2(e, axis0), atan2(n - bulge * sin0, r + bulge * cos0)); // radians
+
+    // Ground movement per pixel (km east, km north), and its inverse.
+    const float3 p = ro + d;
+    const float3 up = normalize(p);
+    const float3 east = normalize(float3(-p.y, p.x, 0.0) + float3(0.0, 1e-9, 0.0));
+    const float3 north = cross(up, east);
+    // Slopes seen edge-on would smear the line into specks: stretch it at most
+    // 2.5 times as much as level ground there would.
+    const float facing = min(min(dot(rd, ground_n), 0.4 * dot(rd, up)), -0.03);
+    const float3 dpx = t * (drdx - rd * (dot(drdx, ground_n) / facing));
+    const float3 dpy = t * (drdy - rd * (dot(drdy, ground_n) / facing));
+    const float2 jx = float2(dot(dpx, east), dot(dpx, north));
+    const float2 jy = float2(dot(dpy, east), dot(dpy, north));
+    const float det = jx.x * jy.y - jx.y * jy.x;
+    if (abs(det) < 1e-20)
+        return float4(0.0);
+    const float2x2 to_px = float2x2(float2(jy.y, -jx.y) / det, float2(-jy.x, jx.x) / det);
+
+    // The finest level whose cells list everything the glow can reach. Far
+    // out, where even the coarsest falls short, the glow narrows instead.
+    const float px_deg = sqrt(dot(jx, jx) + dot(jy, jy)) / kBottom * 180.0 / kPi;
+    const float reach_px = min(b.style.x, levels[b.origin.z - 1].margin_deg / px_deg * 0.999);
+    if (reach_px < half_px + 1.0)
+        return float4(0.0);
+    const float need_deg = reach_px * px_deg;
+    int level = 0;
+    while (level < b.origin.z && levels[level].margin_deg < need_deg)
+        ++level;
+    if (level == b.origin.z)
+        return float4(0.0);
+    const BorderLevel grid = levels[level];
+    const float lat = asin(clamp(up.z, -1.0, 1.0));
+    const float lon = atan2(p.y, p.x);
+    const uint col = min(uint((lon * 180.0 / kPi + 180.0) / grid.cell_deg), grid.columns - 1);
+    const uint row = min(uint((lat * 180.0 / kPi + 90.0) / grid.cell_deg), grid.rows - 1);
+    const uint cell = grid.first_cell + row * grid.columns + col;
+
+    const float2 km = float2(kBottom * cos(lat), kBottom);
+    float best = reach_px * reach_px;
+    float best_turn = 0.0;
+    float side = 0.0;
+    uint pair = 0;
+    for (uint i = cells[cell]; i < cells[cell + 1]; ++i) {
+        const BorderSegment s = segments[i];
+        const float2 p0 = to_px * ((angle_offset(s.lon0, s.lat0, b.origin.xy) * kUnit - here) * km);
+        const float2 p1 = to_px * ((angle_offset(s.lon1, s.lat1, b.origin.xy) * kUnit - here) * km);
+        const float2 dir = p1 - p0;
+        const float along = -dot(p0, dir) / max(dot(dir, dir), 1e-12);
+        const float2 q = along <= 0.0 ? p0 : along >= 1.0 ? p1 : p0 + dir * along;
+        const float dist2 = dot(q, q);
+        if (dist2 > best)
+            continue;
+        // At a corner both segments are equally near. The one seen more
+        // squarely tells the side correctly.
+        const float turn = (dir.x * -q.y + dir.y * q.x) / max(length(dir) * length(q), 1e-12);
+        if (dist2 == best && abs(turn) <= abs(best_turn))
+            continue;
+        best = dist2;
+        best_turn = turn;
+        side = turn;
+        pair = s.countries;
+    }
+    if (pair == 0)
+        return float4(0.0);
+
+    // to_px may mirror the map; `det` says whether it does.
+    const bool left = (side > 0.0) == (det > 0.0);
+    const float4 own = colors[left ? pair >> 16 : pair & 0xffff];
+    const float4 other = colors[left ? pair & 0xffff : pair >> 16];
+    const float dist = sqrt(best);
+    const float4 line = mix(other, own, saturate(0.5 + dist));
+    const float body = 1.0 - smoothstep(half_px - 0.5, half_px + 0.5, dist);
+    // A tint of the country's color fading inland from its border.
+    const float fade = 1.0 - dist / reach_px;
+    const float glow = own.a * 0.5 * fade * fade;
+    const float a = line.a * body;
+    return float4(line.rgb * body + own.rgb * glow * (1.0 - a), a + glow * (1.0 - a));
+}
+
 float3 aces(float3 x)
 {
     return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
@@ -695,6 +831,11 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
                          texture2d_array<float> height_tex [[texture(4)]],
                          texture2d<float> height_max [[texture(5)]],
                          constant float4* craters [[buffer(1)]],
+                         constant BorderUniforms& borders [[buffer(2)]],
+                         const device BorderLevel* border_levels [[buffer(3)]],
+                         const device uint* border_cells [[buffer(4)]],
+                         const device BorderSegment* border_segments [[buffer(5)]],
+                         const device float4* border_colors [[buffer(6)]],
                          sampler samp [[sampler(0)]])
 {
     const float2 size = u.grid.yz;
@@ -821,6 +962,7 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
     float lon = 0.0;
     float2 dlat = float2(0.0);
     float2 dlon = float2(0.0);
+    float3 ground_n = float3(0.0, 0.0, 1.0);
     if (hits_horse) {
         const float3 hn = horse_normal;
         const float mu = dot(float3(0.0, 0.0, 1.0), sun);
@@ -838,6 +980,7 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
     } else if (hits_ground) {
         const float3 p = ro + rd * t_ground;
         const float3 n = normalize(p);
+        ground_n = n;
         lat = asin(clamp(n.z, -1.0, 1.0));
         lon = atan2(n.y, n.x);
         dlat = float2(dfdx(lat), dfdy(lat));
@@ -888,6 +1031,7 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
         float sky_term = 1.0;
         if (exaggeration > 0.0 || cs.count > 0) {
             const float3 tn = terrain_normal(height_tex, samp, n, ground_lod, exaggeration, cs);
+            ground_n = tn;
             sun_term = saturate(dot(tn, gsun)) * smoothstep(-0.02, 0.04, mu_s);
             sky_term = 0.5 + 0.5 * dot(tn, n);
         }
@@ -898,6 +1042,19 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
 
     float3 color = lum + throughput * surface;
     color = aces(color * exposure);
+
+    // --- country borders (display space, like the grid)
+    if (hits_ground && !hits_horse && borders.origin.z > 0) {
+        const float3 view = u.cam_forward.xyz + ndc.x * u.cam_right.w * u.cam_right.xyz +
+                            ndc.y * u.cam_up.w * u.cam_up.xyz;
+        const float3 vx = u.cam_right.xyz * (2.0 * u.cam_right.w / size.x);
+        const float3 vy = u.cam_up.xyz * (-2.0 * u.cam_up.w / size.y);
+        const float inv = 1.0 / length(view);
+        const float4 line = country_border(borders, border_levels, border_cells, border_segments, border_colors, ro,
+                                           rd, t_ground, ground_n, (vx - rd * dot(vx, rd)) * inv,
+                                           (vy - rd * dot(vy, rd)) * inv);
+        color = color * (1.0 - line.a) + line.rgb;
+    }
 
     // --- lat/long grid (display space, so it stays crisp)
     if (hits_ground && !hits_horse && u.grid.x > 0.5) {
@@ -1057,6 +1214,9 @@ fragment float4 marker_fs(MarkerOut in [[stage_in]])
         return float4(srgb_to_linear(saturate(in.color.rgb * shade)) * soft * a, soft * a);
     } else if (shape == 3) {
         d = length(p) - r;
+    } else if (shape == 7) {
+        const float2 along = float2(cos(in.geometry.w), sin(in.geometry.w));
+        d = length(p - along * clamp(dot(p, along), -r, r)) - 0.5 * w;
     } else {
         d = abs(length(p) - r) - 0.5 * w;
         if (shape == 2 && fract(atan2(p.y, p.x) / (2.0 * kPi) * 20.0) > 0.55)
@@ -1106,6 +1266,23 @@ fragment float4 glyph_fs(GlyphOut in [[stage_in]], texture2d<float> atlas [[text
     }
     const float a = in.color.a;
     return float4(srgb_to_linear(in.color.rgb) * coverage * a, max(coverage, halo * 0.75) * a);
+}
+
+// Distance-field text (see ui/label_atlas.h): sharp at any size, with a soft
+// dark shadow.
+fragment float4 label_fs(GlyphOut in [[stage_in]], texture2d<float> atlas [[texture(0)]])
+{
+    constexpr sampler s(filter::linear, address::clamp_to_zero);
+    const float kSpreadTexels = 12.0; // render::kLabelSpreadTexels
+    const float texels_per_px = max(abs(dfdx(in.uv.x)) * float(atlas.get_width()), 1e-6);
+    const float d = (atlas.sample(s, in.uv).r - 0.5) * 2.0 * kSpreadTexels / texels_per_px; // pixels, + = inside
+    const float coverage = saturate(d + 0.5);
+    // Soft shadow all round, no hard outline.
+    const float shadow_px = min(7.0, 0.95 * kSpreadTexels / texels_per_px);
+    const float near = saturate(1.0 + d / shadow_px);
+    const float halo = near * near * (3.0 - 2.0 * near);
+    const float a = in.color.a;
+    return float4(srgb_to_linear(in.color.rgb) * coverage * a, max(coverage, halo * 0.8) * a);
 }
 )MSL";
 }

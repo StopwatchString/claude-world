@@ -3,6 +3,7 @@
 #   - JPL DE440s planetary ephemeris (Sun/Moon/Earth positions, 1849-2150)
 #   - NASA Blue Marble Next Generation, one image per month (day surface)
 #   - NASA Black Marble 2016 (city lights for the night side)
+#   - Natural Earth 1:10m country outlines and names (public domain)
 # With --hires, also fetches the 21600x10800 Blue Marble for every month
 # (~30 MB each, 2 km per pixel instead of 7.4 km); the app prefers these.
 # Re-running skips files that are already present.
@@ -39,6 +40,14 @@ if [ ! -s assets/etopo1_ice_g_i2.bin ]; then
         assets/etopo1_ice_g_i2.zip
     unzip -o -q assets/etopo1_ice_g_i2.zip etopo1_ice_g_i2.bin -d assets
     rm assets/etopo1_ice_g_i2.zip
+fi
+
+# Country outlines (.shp) and names (.dbf), ~5 MB download.
+COUNTRIES=ne_10m_admin_0_countries
+if [ ! -s "assets/$COUNTRIES.shp" ] || [ ! -s "assets/$COUNTRIES.dbf" ]; then
+    fetch "https://naciscdn.org/naturalearth/10m/cultural/$COUNTRIES.zip" "assets/$COUNTRIES.zip"
+    unzip -o -q "assets/$COUNTRIES.zip" "$COUNTRIES.shp" "$COUNTRIES.dbf" -d assets
+    rm "assets/$COUNTRIES.zip"
 fi
 
 if [ "${1:-}" = "--hires" ]; then

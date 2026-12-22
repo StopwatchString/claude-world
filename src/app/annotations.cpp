@@ -419,6 +419,10 @@ render::Annotations build_annotations(const render::FrameParams& frame, const Vi
         }
     }
 
+    CountryNames names = place_country_labels(frame, viewport, settings.countries, builder.taken);
+    builder.out.labels = std::move(names.glyphs);
+    builder.out.markers.insert(builder.out.markers.end(), names.leaders.begin(), names.leaders.end());
+
     const std::vector<double> ladder = grid_ladder(frame.grid);
     if (settings.grid_labels && !ladder.empty()) {
         const double lat_step = label_step(b, viewport, settings.terrain, ladder, settings.focus, true);

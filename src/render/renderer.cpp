@@ -2,6 +2,7 @@
 
 #include "render/shaders.h"
 #include "render/texture_loader.h"
+#include "geo/geo.h"
 
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
@@ -27,6 +28,8 @@ constexpr uint32_t kTransmittanceW = 256;
 constexpr uint32_t kTransmittanceH = 64;
 constexpr uint32_t kMultiscatterSize = 32;
 constexpr float kOverlayMarginPoints = 12.0f;
+constexpr float kBorderHalfWidthPoints = 1.0f; ///< each country's side of a border line
+constexpr float kBorderGlowPoints = 9.0f;      ///< reach of the color fading inland
 
 /// @brief Writes tightly packed BGRA8 sRGB pixels to a PNG via ImageIO.
 bool write_png(const std::string& path, const std::vector<uint8_t>& bgra, const uint32_t width,
@@ -118,6 +121,48 @@ simd_float3 to_float(const simd_double3 v)
     return simd_make_float3(static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(v.z));
 }
 
+/// @brief Copies `data` into a new shared buffer.
+template <typename T>
+NS::SharedPtr<MTL::Buffer> make_buffer(MTL::Device* device, const std::span<const T> data)
+{
+    return NS::TransferPtr(device->newBuffer(data.data(), data.size_bytes(), MTL::ResourceStorageModeShared));
+}
+
+/// @brief Uploads a coverage image; an empty image gives an empty pointer.
+NS::SharedPtr<MTL::Texture> make_alpha_texture(MTL::Device* device, const AlphaImage& image)
+{
+    if (image.width == 0 || image.height == 0)
+        return {};
+    MTL::TextureDescriptor* desc =
+        MTL::TextureDescriptor::texture2DDescriptor(MTL::PixelFormatR8Unorm, image.width, image.height, false);
+    desc->setUsage(MTL::TextureUsageShaderRead);
+    desc->setStorageMode(MTL::StorageModeShared);
+    NS::SharedPtr<MTL::Texture> texture = NS::TransferPtr(device->newTexture(desc));
+    if (texture)
+        texture->replaceRegion(MTL::Region::Make2D(0, 0, image.width, image.height), 0, image.pixels.data(),
+                               image.width);
+    return texture;
+}
+
+/// @brief Border constants for a camera: the shader measures positions from
+///        the point below it, so borders stay steady down to street level.
+BorderUniforms border_uniforms(const FrameParams& params, const int32_t levels, const float ui_scale)
+{
+    const geo::LatLon below = geo::from_vector(params.camera_pos);
+    const double lat = geo::to_radians(below.lat_deg);
+    const double lon = geo::to_radians(below.lon_deg);
+    const simd_double3 up = simd_normalize(params.camera_pos);
+    const simd_double3 east = simd_make_double3(-std::sin(lon), std::cos(lon), 0.0);
+    return BorderUniforms{
+        .origin = simd_make_int4(geo::to_angle_units(below.lon_deg), geo::to_angle_units(below.lat_deg),
+                                 params.borders ? levels : 0, 0),
+        .east = simd_make_float4(to_float(east), kBorderHalfWidthPoints * ui_scale),
+        .north = simd_make_float4(to_float(simd_cross(up, east)), static_cast<float>(simd_length(params.camera_pos))),
+        .up = simd_make_float4(to_float(up), static_cast<float>(std::cos(lat))),
+        .style = simd_make_float4(kBorderGlowPoints * ui_scale, 0.0f, 0.0f, 0.0f),
+    };
+}
+
 } // namespace
 
 Renderer::Renderer() = default;
@@ -134,7 +179,14 @@ Renderer& Renderer::operator=(Renderer&& other) noexcept
         m_overlay_pipeline = std::move(other.m_overlay_pipeline);
         m_marker_pipeline = std::move(other.m_marker_pipeline);
         m_glyph_pipeline = std::move(other.m_glyph_pipeline);
+        m_label_pipeline = std::move(other.m_label_pipeline);
         m_glyph_atlas = std::move(other.m_glyph_atlas);
+        m_label_atlas = std::move(other.m_label_atlas);
+        m_border_levels = std::move(other.m_border_levels);
+        m_border_cells = std::move(other.m_border_cells);
+        m_border_segments = std::move(other.m_border_segments);
+        m_border_colors = std::move(other.m_border_colors);
+        m_border_level_count = other.m_border_level_count;
         m_height = std::move(other.m_height);
         m_height_max = std::move(other.m_height_max);
         m_max_height_km = other.m_max_height_km;
@@ -176,8 +228,9 @@ std::optional<Renderer> Renderer::create(const RendererAssets& assets)
     r.m_overlay_pipeline = make_pipeline(r.m_device.get(), library.get(), "overlay_vs", "overlay_fs", true);
     r.m_marker_pipeline = make_pipeline(r.m_device.get(), library.get(), "marker_vs", "marker_fs", true);
     r.m_glyph_pipeline = make_pipeline(r.m_device.get(), library.get(), "glyph_vs", "glyph_fs", true);
+    r.m_label_pipeline = make_pipeline(r.m_device.get(), library.get(), "glyph_vs", "label_fs", true);
     if (!r.m_scene_pipeline || !r.m_overlay_pipeline || !r.m_marker_pipeline || !r.m_glyph_pipeline ||
-        !r.build_luts(library.get()))
+        !r.m_label_pipeline || !r.build_luts(library.get()))
         return std::nullopt;
 
     NS::SharedPtr<MTL::SamplerDescriptor> sampler = NS::TransferPtr(MTL::SamplerDescriptor::alloc()->init());
@@ -259,19 +312,32 @@ bool Renderer::set_elevation(const geo::ElevationMap& map)
     return m_height && m_height_max;
 }
 
+bool Renderer::set_borders(const geo::BorderMap& map, const std::span<const simd_float3> colors)
+{
+    if (map.levels.empty() || map.segments.empty())
+        return false;
+    std::vector<simd_float4> table;
+    table.reserve(colors.size() + 1);
+    table.emplace_back(simd_make_float4(0.0f, 0.0f, 0.0f, 0.0f));
+    for (const simd_float3 color : colors)
+        table.emplace_back(simd_make_float4(color, 1.0f));
+    m_border_levels = make_buffer<geo::BorderLevel>(m_device.get(), map.levels);
+    m_border_cells = make_buffer<uint32_t>(m_device.get(), map.cell_starts);
+    m_border_segments = make_buffer<geo::BorderSegment>(m_device.get(), map.segments);
+    m_border_colors = make_buffer<simd_float4>(m_device.get(), table);
+    const bool ok = m_border_levels && m_border_cells && m_border_segments && m_border_colors;
+    m_border_level_count = ok ? static_cast<int32_t>(map.levels.size()) : 0;
+    return ok;
+}
+
+void Renderer::set_label_atlas(const AlphaImage& atlas)
+{
+    m_label_atlas = make_alpha_texture(m_device.get(), atlas);
+}
+
 void Renderer::set_glyph_atlas(const AlphaImage& atlas)
 {
-    if (atlas.width == 0 || atlas.height == 0) {
-        m_glyph_atlas = {};
-        return;
-    }
-    MTL::TextureDescriptor* desc =
-        MTL::TextureDescriptor::texture2DDescriptor(MTL::PixelFormatR8Unorm, atlas.width, atlas.height, false);
-    desc->setUsage(MTL::TextureUsageShaderRead);
-    desc->setStorageMode(MTL::StorageModeShared);
-    m_glyph_atlas = NS::TransferPtr(m_device->newTexture(desc));
-    m_glyph_atlas->replaceRegion(MTL::Region::Make2D(0, 0, atlas.width, atlas.height), 0, atlas.pixels.data(),
-                                 atlas.width);
+    m_glyph_atlas = make_alpha_texture(m_device.get(), atlas);
 }
 
 void Renderer::set_overlay(const RgbaImage& image)
@@ -404,6 +470,14 @@ void Renderer::encode(MTL::CommandBuffer* cmd, MTL::Texture* color_target, const
     enc->setRenderPipelineState(m_scene_pipeline.get());
     enc->setFragmentBytes(&u, sizeof(u), 0);
     enc->setFragmentBytes(crater_data.data(), sizeof(simd_float4) * 2 * std::max<uint32_t>(crater_count, 1), 1);
+    const BorderUniforms borders = border_uniforms(params, m_border_level_count, ui_scale);
+    enc->setFragmentBytes(&borders, sizeof(borders), 2);
+    if (m_border_level_count > 0) {
+        enc->setFragmentBuffer(m_border_levels.get(), 0, 3);
+        enc->setFragmentBuffer(m_border_cells.get(), 0, 4);
+        enc->setFragmentBuffer(m_border_segments.get(), 0, 5);
+        enc->setFragmentBuffer(m_border_colors.get(), 0, 6);
+    }
     enc->setFragmentTexture(m_transmittance.get(), 0);
     enc->setFragmentTexture(m_multiscatter.get(), 1);
     enc->setFragmentTexture(m_day.get(), 2);
@@ -428,17 +502,20 @@ void Renderer::encode(MTL::CommandBuffer* cmd, MTL::Texture* color_target, const
         enc->drawPrimitives(MTL::PrimitiveTypeTriangleStrip, NS::UInteger(0), NS::UInteger(4),
                             NS::UInteger(annotations.markers.size()));
     }
-    if (!annotations.glyphs.empty() && m_glyph_atlas) {
-        NS::SharedPtr<MTL::Buffer> buffer = NS::TransferPtr(
-            m_device->newBuffer(annotations.glyphs.data(), annotations.glyphs.size() * sizeof(GlyphQuad),
-                                MTL::ResourceStorageModeShared));
-        enc->setRenderPipelineState(m_glyph_pipeline.get());
+    const auto draw_text = [&](const std::vector<GlyphQuad>& quads, const NS::SharedPtr<MTL::Texture>& atlas,
+                               const NS::SharedPtr<MTL::RenderPipelineState>& pipeline) {
+        if (quads.empty() || !atlas)
+            return;
+        NS::SharedPtr<MTL::Buffer> buffer = make_buffer<GlyphQuad>(m_device.get(), quads);
+        enc->setRenderPipelineState(pipeline.get());
         enc->setVertexBuffer(buffer.get(), 0, 0);
         enc->setVertexBytes(&viewport, sizeof(viewport), 1);
-        enc->setFragmentTexture(m_glyph_atlas.get(), 0);
+        enc->setFragmentTexture(atlas.get(), 0);
         enc->drawPrimitives(MTL::PrimitiveTypeTriangleStrip, NS::UInteger(0), NS::UInteger(4),
-                            NS::UInteger(annotations.glyphs.size()));
-    }
+                            NS::UInteger(quads.size()));
+    };
+    draw_text(annotations.labels, m_label_atlas, m_label_pipeline);
+    draw_text(annotations.glyphs, m_glyph_atlas, m_glyph_pipeline);
 
     if (m_overlay) {
         const float margin = kOverlayMarginPoints * ui_scale;
