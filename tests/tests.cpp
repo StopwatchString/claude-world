@@ -290,20 +290,25 @@ void test_horse()
     expect_g("undo saves the horse", app::horse_state(sea, 60.0, 1.0).alive);
 }
 
-void test_fish()
+/// @brief Checks that each fish moves the way it faces, along the surface.
+bool heads_lead(const std::vector<app::FishLoop>& loops)
 {
-    // Heads lead: each fish moves the way it faces, along the surface.
-    const std::vector<app::Fish> before = app::school_of_fish(100.0);
-    const std::vector<app::Fish> after = app::school_of_fish(100.1);
-    bool leads = true;
+    const std::vector<app::Fish> before = app::school_of_fish(loops, 100.0);
+    const std::vector<app::Fish> after = app::school_of_fish(loops, 100.1);
     for (size_t i = 0; i < before.size(); ++i) {
         const simd_double3 step = simd_normalize(after[i].dir - before[i].dir);
-        leads = leads && simd_dot(step, before[i].forward) > 0.99 &&
-                std::abs(simd_dot(before[i].dir, before[i].forward)) < 1e-9;
+        if (simd_dot(step, before[i].forward) < 0.99 || std::abs(simd_dot(before[i].dir, before[i].forward)) > 1e-9)
+            return false;
     }
-    expect_g("fish swim forward", !before.empty() && leads);
+    return !before.empty();
+}
 
-    const app::Fish& fish = before.front();
+void test_fish()
+{
+    const std::vector<app::FishLoop> few = app::stock_oceans(nullptr);
+    expect_g("fish swim forward", heads_lead(few));
+
+    const app::Fish fish = app::school_of_fish(few, 0.0).front();
     const simd_double3 above = fish.dir * (app::kEarthRadiusKm + 3000.0);
     expect_g("fish in view", app::fish_in_view(fish, above, -fish.dir, 0.5));
     expect_g("fish behind the camera", !app::fish_in_view(fish, above, fish.dir, 0.5));
@@ -311,25 +316,25 @@ void test_fish()
 
     const std::optional<geo::ElevationMap> map = geo::ElevationMap::load_etopo1("assets/etopo1_ice_g_i2.bin");
     if (!map) {
-        std::cout << "fish loops: skipped (no elevation data)\n";
+        std::cout << "stocked oceans: skipped (no elevation data)\n";
         return;
     }
-    // From nose to tail they keep to the sea (small islands aside).
-    std::vector<int32_t> ashore(before.size(), 0);
-    constexpr int32_t kTimes = 600;
-    for (int32_t t = 0; t < kTimes; ++t) {
-        const std::vector<app::Fish> school = app::school_of_fish(static_cast<double>(t));
-        for (size_t i = 0; i < school.size(); ++i)
+    const std::vector<app::FishLoop> loops = app::stock_oceans(&*map);
+    expect_g("stocked fish swim forward", heads_lead(loops));
+    // From nose to tail they keep to the sea (the odd small island aside).
+    size_t points = 0;
+    size_t ashore = 0;
+    for (int32_t t = 0; t < 300; ++t)
+        for (const app::Fish& f : app::school_of_fish(loops, static_cast<double>(t)))
             for (const double along : {-0.5, 0.0, 0.5}) {
-                const simd_double3 at =
-                    school[i].dir + school[i].forward * (along * school[i].length_km / app::kEarthRadiusKm);
+                const simd_double3 at = f.dir + f.forward * (along * f.length_km / app::kEarthRadiusKm);
+                ++points;
                 if (map->height_m(geo::from_vector(at)) > 0.0)
-                    ++ashore[i];
+                    ++ashore;
             }
-    }
-    for (size_t i = 0; i < ashore.size(); ++i)
-        expect_g(std::format("fish {} at sea ({} of {} points ashore)", i, ashore[i], 3 * kTimes),
-                 ashore[i] < 3 * kTimes / 100);
+    std::cout << std::format("oceans: {} fish, {} of {} points ashore\n", loops.size(), ashore, points);
+    expect_g("plenty of fish", loops.size() > 200 && loops.size() <= 1024);
+    expect_g("fish at sea", ashore * 200 < points);
 }
 
 /// @brief A square ring, clockwise (the country is on the right).

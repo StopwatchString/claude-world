@@ -41,7 +41,7 @@ struct SceneUniforms {
 constexpr uint32_t kMaxGpuCraters = 32;
 
 /// @brief Most fish sent to the GPU per frame.
-constexpr uint32_t kMaxGpuFish = 32;
+constexpr uint32_t kMaxGpuFish = 1024;
 
 /// @brief Per-frame constants for country borders. Layout matches
 ///        `BorderUniforms` in the shader.

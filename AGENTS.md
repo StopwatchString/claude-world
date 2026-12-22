@@ -96,11 +96,12 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
   reaches the pole launches it, tumbles it about its body and lands it
   charred and dead on its back (limp neck, crossed-out eyes, "(dead)" label);
   undo restores it.
-- Fish (`src/app/fish.cpp`): 18 giant koi (110-600 km long), each circling a
-  hand-placed stretch of open sea; pose is a function of the app clock only.
-  The shader (`fish_at`) paints them on the sea surface, so there is no
-  geometry to collide with. While one is visibly on screen the main loop draws
-  at full rate.
+- Fish (`src/app/fish.cpp`): hundreds of giant koi (77-380 km long).
+  `stock_oceans` spreads them evenly at startup and keeps the loops that stay
+  at sea on the elevation map (a few hand-placed ones without it); pose is a
+  function of the app clock only. The shader (`fish_at`) paints those above the
+  horizon on the sea surface, so there is no geometry to collide with. While
+  one is visibly on screen the main loop draws at full rate.
 - Always-day (`light_dir.w = 2`): every point is lit by a sun 50° up toward
   the camera's north-west, laid into the local horizontal; no Sun disc.
 - Camera: `app::SurfaceCamera` = focus lat/lon on the surface, heading (0 =

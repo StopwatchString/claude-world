@@ -434,8 +434,6 @@ void Renderer::encode(MTL::CommandBuffer* cmd, MTL::Texture* color_target, const
     std::array<simd_float4, 2 * kMaxGpuCraters> crater_data{};
     std::copy_n(params.craters.begin(), crater_count * 2, crater_data.begin());
     const uint32_t fish_count = static_cast<uint32_t>(std::min<size_t>(params.fish.size() / 3, kMaxGpuFish));
-    std::array<simd_float4, 3 * kMaxGpuFish> fish_data{};
-    std::copy_n(params.fish.begin(), fish_count * 3, fish_data.begin());
     const SceneUniforms u{
         .cam_pos = simd_make_float4(to_float(params.camera_pos), static_cast<float>(altitude)),
         .cam_right = simd_make_float4(to_float(right), tan_y * aspect),
@@ -473,7 +471,12 @@ void Renderer::encode(MTL::CommandBuffer* cmd, MTL::Texture* color_target, const
     enc->setRenderPipelineState(m_scene_pipeline.get());
     enc->setFragmentBytes(&u, sizeof(u), 0);
     enc->setFragmentBytes(crater_data.data(), sizeof(simd_float4) * 2 * std::max<uint32_t>(crater_count, 1), 1);
-    enc->setFragmentBytes(fish_data.data(), sizeof(simd_float4) * 3 * std::max<uint32_t>(fish_count, 1), 7);
+    // Too many for setFragmentBytes (4 KB).
+    const simd_float4 no_fish{};
+    const NS::SharedPtr<MTL::Buffer> fish = NS::TransferPtr(
+        m_device->newBuffer(fish_count > 0 ? params.fish.data() : &no_fish,
+                            sizeof(simd_float4) * std::max<uint32_t>(3 * fish_count, 1), MTL::ResourceStorageModeShared));
+    enc->setFragmentBuffer(fish.get(), 0, 7);
     const BorderUniforms borders = border_uniforms(params, m_border_level_count, ui_scale);
     enc->setFragmentBytes(&borders, sizeof(borders), 2);
     if (m_border_level_count > 0) {

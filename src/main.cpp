@@ -88,6 +88,7 @@ struct SceneExtras {
     bool aim_detached;
     bool borders;     ///< country borders and names
     double now_s;     ///< app clock
+    std::span<const app::FishLoop> fish;
     double shake_rad; ///< camera shake amplitude this frame
 };
 
@@ -350,8 +351,10 @@ render::FrameParams make_frame_params(const app::SurfaceCamera& camera, const as
         rim_km = std::max(rim_km, static_cast<float>(0.2 * depth));
     }
     std::vector<simd_float4> fish;
-    fish.reserve(3 * render::kMaxGpuFish);
-    for (const app::Fish& f : app::school_of_fish(extras.now_s)) {
+    fish.reserve(3 * extras.fish.size());
+    for (const app::Fish& f : app::school_of_fish(extras.fish, extras.now_s)) {
+        if (!app::fish_above_horizon(f, p.position))
+            continue;
         fish.emplace_back(simd_make_float4(static_cast<float>(f.dir.x), static_cast<float>(f.dir.y),
                                            static_cast<float>(f.dir.z), static_cast<float>(f.length_km)));
         fish.emplace_back(simd_make_float4(static_cast<float>(f.forward.x), static_cast<float>(f.forward.y),
@@ -525,12 +528,12 @@ simd_double3 aim_direction(const render::FrameParams& frame, const app::Viewport
 }
 
 /// @brief True if any fish can be seen swimming in this frame.
-bool fish_swimming(const render::FrameParams& frame, const app::Viewport& viewport, const double now_s)
+bool fish_swimming(const render::FrameParams& frame, const app::Viewport& viewport, const SceneExtras& extras)
 {
     const simd_double3 forward = simd_normalize(frame.camera_forward);
     const simd_double3 corner = aim_direction(frame, viewport, simd_make_float2(1.0f, 1.0f));
     const double half_fov = std::acos(std::clamp(simd_dot(forward, corner), -1.0, 1.0));
-    const std::vector<app::Fish> school = app::school_of_fish(now_s);
+    const std::vector<app::Fish> school = app::school_of_fish(extras.fish, extras.now_s);
     return std::any_of(school.begin(), school.end(), [&](const app::Fish& f) {
         return app::fish_in_view(f, frame.camera_pos, forward, half_fov);
     });
@@ -628,12 +631,14 @@ int main(const int argc, const char* const argv[])
         .range_km = kDefaultRangeKm,
         .focus_ground_km = 0.0,
     }), terrain);
+    const std::vector<app::FishLoop> fish = app::stock_oceans(terrain.map);
     SceneExtras extras{
         .always_day = options->always_day,
         .aim_ndc = options->aim,
         .aim_detached = simd_length(options->aim) > 0.0f,
         .borders = options->borders,
         .now_s = 0.0,
+        .fish = fish,
         .shake_rad = 0.0,
     };
 
@@ -884,7 +889,7 @@ int main(const int argc, const char* const argv[])
         const bool horse_breathes =
             frame.horse_char <= 0.0f && simd_distance(frame.horse_pos, frame.camera_pos) < kHorseIdleKm;
         const bool changed = !last_view || !same_view(view, *last_view) || !blasts.empty() || horse_breathes ||
-                             fish_swimming(frame, viewport, extras.now_s);
+                             fish_swimming(frame, viewport, extras);
         last_view = view;
         since_change = changed ? 0.0 : since_change + dt;
         since_draw += dt;

@@ -667,7 +667,7 @@ struct FishSample {
 
 // The fish covering the sea at the unit direction `n`. `pixel` = change of n
 // per pixel. `fish`: three float4 each, see FrameParams::fish.
-FishSample fish_at(constant float4* fish, int count, float3 n, float pixel)
+FishSample fish_at(const device float4* fish, int count, float3 n, float pixel)
 {
     FishSample out = {float3(0.0), 0.0, float3(0.0)};
     for (int i = 0; i < count; ++i) {
@@ -932,7 +932,7 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
                          const device uint* border_cells [[buffer(4)]],
                          const device BorderSegment* border_segments [[buffer(5)]],
                          const device float4* border_colors [[buffer(6)]],
-                         constant float4* fish [[buffer(7)]],
+                         const device float4* fish [[buffer(7)]],
                          sampler samp [[sampler(0)]])
 {
     const float2 size = u.grid.yz;
