@@ -33,6 +33,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -47,6 +48,11 @@ constexpr double kZoomPerSecond = 1.6;      ///< log-scale rate at full trigger
 constexpr double kTickGroundFraction = 0.02; ///< one pad detent ~ 2% of the range
 constexpr double kKmPerDegree = 111.195;
 constexpr double kPanelRefreshSeconds = 0.1;
+// Power: a still picture is redrawn only often enough for the clock and the sky.
+constexpr double kSettleSeconds = 0.5;       ///< full rate for this long after the last change
+constexpr double kIdleRedrawSeconds = 0.25;  ///< redraw interval of a still picture
+constexpr double kHorseIdleKm = 0.5;         ///< its breathing is visible from closer than this
+constexpr std::chrono::milliseconds kIdlePoll{8}; ///< input poll interval while nothing is drawn
 constexpr float kPanelMarginPoints = 12.0f; ///< matches the renderer's overlay margin
 constexpr std::string_view kEphemerisPath = "assets/de440s.bsp";
 constexpr std::string_view kElevationPath = "assets/etopo1_ice_g_i2.bin";
@@ -83,6 +89,44 @@ struct SceneExtras {
     double now_s;     ///< app clock
     double shake_rad; ///< camera shake amplitude this frame
 };
+
+/// @brief Everything that changes the picture other than the passing of time.
+struct ViewState {
+    app::SurfaceCamera camera;
+    std::chrono::system_clock::duration clock_offset;
+    simd_double3 horse_pos;
+    simd_float2 aim_ndc;
+    app::PixelSize size;
+    float exaggeration;
+    size_t edits_applied;
+    int32_t time_step;
+    uint32_t ticks_across_pad;
+    render::GridMode grid;
+    PanelMode panel;
+    bool labels;
+    bool sky_markers;
+    bool borders;
+    bool always_day;
+    bool aim_detached;
+    bool north_lock;
+    bool connected;
+    bool visible;
+};
+
+/// @brief True if both states show the same picture.
+bool same_view(const ViewState& a, const ViewState& b)
+{
+    return a.camera.focus.lat_deg == b.camera.focus.lat_deg && a.camera.focus.lon_deg == b.camera.focus.lon_deg &&
+           a.camera.heading_deg == b.camera.heading_deg && a.camera.tilt_deg == b.camera.tilt_deg &&
+           a.camera.range_km == b.camera.range_km && a.camera.focus_ground_km == b.camera.focus_ground_km &&
+           a.clock_offset == b.clock_offset && simd_equal(a.horse_pos, b.horse_pos) &&
+           simd_equal(a.aim_ndc, b.aim_ndc) && a.size.width == b.size.width && a.size.height == b.size.height &&
+           a.exaggeration == b.exaggeration && a.edits_applied == b.edits_applied && a.time_step == b.time_step &&
+           a.ticks_across_pad == b.ticks_across_pad && a.grid == b.grid && a.panel == b.panel &&
+           a.labels == b.labels && a.sky_markers == b.sky_markers && a.borders == b.borders &&
+           a.always_day == b.always_day && a.aim_detached == b.aim_detached && a.north_lock == b.north_lock &&
+           a.connected == b.connected && a.visible == b.visible;
+}
 
 /// @brief Time per left-trackpad detent, cycled with D-pad left.
 struct TimeStep {
@@ -348,6 +392,7 @@ struct PanelState {
     bool connected;
     uint32_t ticks_across_pad;
     double fps;
+    bool idle; ///< still picture, redrawn only now and then
     geo::LatLon subsolar;
     geo::LatLon sublunar;
     PanelMode mode;
@@ -419,8 +464,9 @@ std::vector<ui::PanelLine> panel_lines(const PanelState& s)
                                                  geo::format_dms(s.sublunar.lat_deg, true),
                                                  geo::format_dms(s.sublunar.lon_deg, false)),
                                      dim, false});
-    lines.emplace_back(ui::PanelLine{std::format("Status  controller {}   {:.0f} fps",
-                                                 s.connected ? "connected" : "not found", s.fps),
+    lines.emplace_back(ui::PanelLine{std::format("Status  controller {}   {}",
+                                                 s.connected ? "connected" : "not found",
+                                                 s.idle ? "idle" : std::format("{:.0f} fps", s.fps)),
                                      dim, false});
     if (s.mode != PanelMode::Full) {
         lines.emplace_back(ui::PanelLine{"Menu ≡  hide this panel, again for controls", dim, false});
@@ -578,6 +624,7 @@ int main(const int argc, const char* const argv[])
         .connected = false,
         .ticks_across_pad = input.ticks_across_pad(),
         .fps = 0.0,
+        .idle = false,
         .subsolar = subsolar,
         .sublunar = geo::from_vector(sky->moon_km),
         .mode = options->panel,
@@ -668,6 +715,9 @@ int main(const int argc, const char* const argv[])
     blasts.reserve(16);
     bool north_lock = false;
     uint32_t blast_seed = 1;
+    std::optional<ViewState> last_view;
+    double since_change = 0.0;
+    double since_draw = 0.0;
 
     while (!window->should_close()) {
         NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
@@ -784,15 +834,51 @@ int main(const int argc, const char* const argv[])
 
         const app::PixelSize size = window->pixel_size();
         const float scale = window->backing_scale();
+        const render::FrameParams frame = make_frame_params(camera, *sky, grid, terrain, extras);
+
+        // Full frame rate while anything moves; a still picture is kept.
+        const ViewState view{
+            .camera = camera,
+            .clock_offset = clock_offset,
+            .horse_pos = frame.horse_pos,
+            .aim_ndc = extras.aim_ndc,
+            .size = size,
+            .exaggeration = static_cast<float>(terrain.exaggeration),
+            .edits_applied = timeline.applied,
+            .time_step = time_step,
+            .ticks_across_pad = input.ticks_across_pad(),
+            .grid = grid,
+            .panel = panel_mode,
+            .labels = labels,
+            .sky_markers = sky_markers,
+            .borders = extras.borders,
+            .always_day = extras.always_day,
+            .aim_detached = extras.aim_detached,
+            .north_lock = north_lock,
+            .connected = input.connected(),
+            .visible = window->is_visible(),
+        };
+        const bool horse_breathes =
+            frame.horse_char <= 0.0f && simd_distance(frame.horse_pos, frame.camera_pos) < kHorseIdleKm;
+        const bool changed = !last_view || !same_view(view, *last_view) || !blasts.empty() || horse_breathes;
+        last_view = view;
+        since_change = changed ? 0.0 : since_change + dt;
+        since_draw += dt;
+        const bool active = since_change < kSettleSeconds;
+        if (!view.visible || (!active && since_draw < kIdleRedrawSeconds)) {
+            std::this_thread::sleep_for(kIdlePoll);
+            continue;
+        }
+        panel_timer += since_draw;
+        fps_timer += since_draw;
+        since_draw = 0.0;
 
         ++frames;
-        fps_timer += dt;
         if (fps_timer >= 0.5) {
             fps = frames / fps_timer;
             frames = 0;
             fps_timer = 0.0;
         }
-        panel_timer += dt;
         if (panel_timer >= kPanelRefreshSeconds) {
             panel_timer = 0.0;
             panel = PanelState{
@@ -804,6 +890,7 @@ int main(const int argc, const char* const argv[])
                 .connected = input.connected(),
                 .ticks_across_pad = input.ticks_across_pad(),
                 .fps = fps,
+                .idle = !active,
                 .subsolar = geo::from_vector(sky->sun_km),
                 .sublunar = geo::from_vector(sky->moon_km),
                 .mode = panel_mode,
@@ -828,7 +915,6 @@ int main(const int argc, const char* const argv[])
             renderer->set_glyph_atlas(atlas.image);
         }
 
-        const render::FrameParams frame = make_frame_params(camera, *sky, grid, terrain, extras);
         render::Annotations notes =
             app::build_annotations(frame, viewport,
                                    annotation_settings(camera, terrain, panel, panel_image, viewport, frame,

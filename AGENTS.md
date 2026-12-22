@@ -121,6 +121,10 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
   horizontal, and "overhead" points on the ground. Text uses a Menlo glyph
   atlas (`src/ui/glyph_atlas.cpp`); markers are SDF quads. Labels never
   overlap each other, the panel or the reticle.
+- Power: the main loop draws at the display's rate only while the picture
+  changes (`ViewState` in `main.cpp`, blasts, the horse up close) and 0.5 s
+  after; a still picture is redrawn 4x/s, a hidden window never. Anything new
+  that alters the picture must be added to `ViewState`, or it will lag.
 - sRGB drawable (shader outputs are linear).
 - Code style: the user's C++ style guide (`cpp-style-guide` skill).
 

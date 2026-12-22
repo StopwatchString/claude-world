@@ -25,6 +25,7 @@ constexpr unsigned long kEventTypeKeyDown = 10;
 constexpr unsigned long kEventTypeKeyUp = 11;
 constexpr unsigned long kModifierCommand = 1ul << 20;
 constexpr uint16_t kKeyCodeEscape = 53;
+constexpr unsigned long kOcclusionStateVisible = 1ul << 1;
 
 /// @brief Sends an Objective-C message with a typed signature.
 template <typename R, typename... Args>
@@ -181,6 +182,12 @@ float Window::backing_scale() const
 {
     assert(m_ns_window != nullptr);
     return static_cast<float>(send<double>(m_ns_window, "backingScaleFactor"));
+}
+
+bool Window::is_visible() const
+{
+    assert(m_ns_window != nullptr);
+    return (send<unsigned long>(m_ns_window, "occlusionState") & kOcclusionStateVisible) != 0;
 }
 
 void Window::set_title(const std::string_view title)

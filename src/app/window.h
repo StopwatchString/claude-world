@@ -50,6 +50,9 @@ public:
     /// @brief Pixels per point (2 on Retina displays).
     [[nodiscard]] float backing_scale() const;
 
+    /// @brief False while the window is minimized or completely covered.
+    [[nodiscard]] bool is_visible() const;
+
     /// @brief Sets the window title.
     void set_title(std::string_view title);
 
