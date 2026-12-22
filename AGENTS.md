@@ -94,7 +94,8 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
 - North Pole horse: an SDF in the scene shader (`trace_horse`). Its state
   (`src/app/horse.cpp`) derives from the applied craters: a blast that
   reaches the pole launches it, tumbles it about its body and lands it
-  charred on its back; undo restores it.
+  charred and dead on its back (limp neck, crossed-out eyes, "(dead)" label);
+  undo restores it.
 - Always-day (`light_dir.w = 2`): every point is lit by a sun 50° up toward
   the camera's north-west, laid into the local horizontal; no Sun disc.
 - Camera: `app::SurfaceCamera` = focus lat/lon on the surface, heading (0 =

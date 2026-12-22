@@ -491,7 +491,7 @@ app::AnnotationSettings annotation_settings(const app::SurfaceCamera& camera, co
         .reserved = std::move(reserved),
         .world_labels = {app::WorldLabel{
             .position = frame.horse_pos + simd_normalize(frame.horse_pos) * 0.006,
-            .text = frame.horse_char > 0.0f ? "North Pole horse (it's fine)" : "North Pole horse",
+            .text = frame.horse_char > 0.0f ? "North Pole horse (dead)" : "North Pole horse",
             .color = simd_make_float4(1.0f, 0.78f, 0.55f, 1.0f),
         }},
         .countries = countries,

@@ -560,14 +560,19 @@ float smin(float a, float b, float k)
     return mix(b, a, h) - k * h * (1.0 - h);
 }
 
-// x = distance (m), y = material: 0 coat, 1 mane/tail/hooves, 2 eyes, 3 blaze.
-float2 horse_sdf(float3 p, float time)
+// x = distance (m), y = material: 0 coat, 1 mane/tail/hooves, 2 eyes, 3 blaze,
+// 4 the crossed-out eyes of a dead horse.
+float2 horse_sdf(float3 p, float time, bool dead)
 {
     const float bob = 0.07 * sin(time * 1.7);
     const float swish = 0.18 * sin(time * 2.3);
     float coat = sd_ellipsoid(p - float3(0.0, 0.0, 1.3), float3(1.05, 0.42, 0.48));
-    coat = smin(coat, sd_capsule(p, float3(0.75, 0.0, 1.45), float3(1.15, 0.0, 2.15 + bob), 0.21), 0.12);
-    coat = smin(coat, sd_capsule(p, float3(1.15, 0.0, 2.2 + bob), float3(1.62, 0.0, 1.92 + bob), 0.17), 0.08);
+    // Dead: the neck hangs limp, level with the back it lies on.
+    const float3 neck = dead ? float3(1.4, 0.0, 1.55) : float3(1.15, 0.0, 2.15 + bob);
+    const float3 poll = dead ? float3(1.45, 0.0, 1.58) : float3(1.15, 0.0, 2.2 + bob);
+    const float3 nose = dead ? float3(1.98, 0.0, 1.5) : float3(1.62, 0.0, 1.92 + bob);
+    coat = smin(coat, sd_capsule(p, float3(0.75, 0.0, 1.45), neck, 0.21), 0.12);
+    coat = smin(coat, sd_capsule(p, poll, nose, 0.17), 0.08);
     float hooves = 1e9;
     for (int i = 0; i < 4; ++i) {
         const float x = (i & 1) != 0 ? 0.68 : -0.68;
@@ -577,17 +582,27 @@ float2 horse_sdf(float3 p, float time)
     }
     for (int side = -1; side <= 1; side += 2) {
         const float y = 0.09 * float(side);
-        coat = min(coat, sd_capsule(p, float3(1.12, y, 2.38 + bob), float3(1.05, y * 1.3, 2.62 + bob), 0.045));
+        const float3 ear = dead ? float3(1.36, y * 1.7, 1.6) : float3(1.12, y, 2.38 + bob);
+        const float3 tip = dead ? float3(1.18, y * 3.2, 1.68) : float3(1.05, y * 1.3, 2.62 + bob);
+        coat = min(coat, sd_capsule(p, ear, tip, 0.045));
     }
-    const float mane = sd_capsule(p, float3(0.66, 0.0, 1.8), float3(1.03, 0.0, 2.45 + bob), 0.09);
+    const float mane = sd_capsule(p, float3(0.66, 0.0, dead ? 1.66 : 1.8),
+                                  dead ? float3(1.35, 0.0, 1.7) : float3(1.03, 0.0, 2.45 + bob), 0.09);
     const float tail = sd_capsule(p, float3(-1.0, 0.0, 1.5), float3(-1.32, swish, 0.75), 0.085);
     const float dark = min(min(mane, tail), hooves);
-    const float eyes = min(length(p - float3(1.34, 0.15, 2.2 + bob)), length(p - float3(1.34, -0.15, 2.2 + bob))) - 0.045;
-    float2 out = float2(coat, (p.x > 1.5 && p.z > 1.85 + bob) ? 3.0 : 0.0);
+    float eyes;
+    if (dead) {
+        const float3 q = float3(p.x, abs(p.y), p.z) - float3(1.66, 0.165, 1.55);
+        eyes = min(sd_capsule(q, float3(-0.08, 0.0, -0.08), float3(0.08, 0.0, 0.08), 0.028),
+                   sd_capsule(q, float3(-0.08, 0.0, 0.08), float3(0.08, 0.0, -0.08), 0.028));
+    } else {
+        eyes = min(length(p - float3(1.34, 0.15, 2.2 + bob)), length(p - float3(1.34, -0.15, 2.2 + bob))) - 0.045;
+    }
+    float2 out = float2(coat, (dead ? p.x > 1.86 : p.x > 1.5 && p.z > 1.85 + bob) ? 3.0 : 0.0);
     if (dark < out.x)
         out = float2(dark, 1.0);
     if (eyes < out.x)
-        out = float2(eyes, 2.0);
+        out = float2(eyes, dead ? 4.0 : 2.0);
     return out;
 }
 
@@ -605,7 +620,7 @@ float3 rotate_aa(float3 v, float3 aa)
 // Distance (km) along rd (from the camera) to the horse, or -1. `base`
 // is where the feet would be standing; `spin` tumbles it about its body.
 // Fills `material` and the world-frame normal.
-float trace_horse(float3 rd, float4 horse, float3 spin, float time, float pix_angle, thread float& material,
+float trace_horse(float3 rd, float4 horse, float3 spin, float time, bool dead, float pix_angle, thread float& material,
                   thread float3& normal)
 {
     const float s = horse.w;
@@ -626,13 +641,13 @@ float trace_horse(float3 rd, float4 horse, float3 spin, float time, float pix_an
     for (int i = 0; i < 96 && t < t1; ++i) {
         // Horse metres, undoing the tumble about the body centre.
         const float3 p = (rotate_aa(rd * t - centre, -spin) + pivot) * (1000.0 / s);
-        const float2 h = horse_sdf(p, time);
+        const float2 h = horse_sdf(p, time, dead);
         if (h.x < 0.002) {
             material = h.y;
             const float e = 0.004;
-            normal = rotate_aa(normalize(float3(horse_sdf(p + float3(e, 0, 0), time).x - horse_sdf(p - float3(e, 0, 0), time).x,
-                                      horse_sdf(p + float3(0, e, 0), time).x - horse_sdf(p - float3(0, e, 0), time).x,
-                                      horse_sdf(p + float3(0, 0, e), time).x - horse_sdf(p - float3(0, 0, e), time).x)), spin);
+            normal = rotate_aa(normalize(float3(horse_sdf(p + float3(e, 0, 0), time, dead).x - horse_sdf(p - float3(e, 0, 0), time, dead).x,
+                                      horse_sdf(p + float3(0, e, 0), time, dead).x - horse_sdf(p - float3(0, e, 0), time, dead).x,
+                                      horse_sdf(p + float3(0, 0, e), time, dead).x - horse_sdf(p - float3(0, 0, e), time, dead).x)), spin);
             return t;
         }
         t += h.x * s * 1e-3;
@@ -883,7 +898,8 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
     float3 horse_normal = float3(0.0, 0.0, 1.0);
     float t_horse = -1.0;
     if (u.horse.w > 0.0)
-        t_horse = trace_horse(rd, u.horse, u.horse_spin.xyz, u.horse_spin.w > 0.0 ? 0.0 : u.misc.z, pix_angle, horse_material, horse_normal);
+        t_horse = trace_horse(rd, u.horse, u.horse_spin.xyz, u.horse_spin.w > 0.0 ? 0.0 : u.misc.z,
+                              u.horse_spin.w > 0.0, pix_angle, horse_material, horse_normal);
     const bool hits_horse = t_horse > 0.0 && (!hits_ground || t_horse < t_ground);
 
     // --- beyond the atmosphere: stars (faded by sky brightness later),
@@ -979,11 +995,13 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
         const float mu = dot(float3(0.0, 0.0, 1.0), sun);
         const float3 t_sun = sun_transmittance(trans, kBottom, mu);
         const float3 sky_light = multiscatter(ms, kBottom, mu) * 2.0 * kPi;
-        const float3 coat = horse_material > 2.5 ? float3(0.85, 0.82, 0.78)
+        const float3 coat = horse_material > 3.5 ? float3(0.8)
+                            : horse_material > 2.5 ? float3(0.85, 0.82, 0.78)
                             : horse_material > 1.5 ? float3(0.01)
                             : horse_material > 0.5 ? float3(0.05, 0.035, 0.025)
                                                    : float3(0.42, 0.2, 0.07);
-        const float3 albedo = mix(coat, float3(0.025, 0.02, 0.018), u.horse_spin.w); // scorched
+        const float3 albedo = mix(coat, float3(0.025, 0.02, 0.018),
+                                  horse_material > 3.5 ? 0.0 : u.horse_spin.w); // scorched
         const float lit = saturate(dot(hn, sun)) * smoothstep(-0.02, 0.04, mu);
         // A faint glow so the horse is findable in the polar night.
         surface = albedo / kPi * (t_sun * lit + sky_light * 0.3 * (0.5 + 0.5 * hn.z)) +
