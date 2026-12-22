@@ -238,7 +238,7 @@ std::optional<Renderer> Renderer::create(const RendererAssets& assets)
     sampler->setMagFilter(MTL::SamplerMinMagFilterLinear);
     sampler->setMipFilter(MTL::SamplerMipFilterLinear);
     sampler->setMaxAnisotropy(8);
-    sampler->setSAddressMode(MTL::SamplerAddressModeClampToEdge); // slices are clamped; seams are 1 texel
+    sampler->setSAddressMode(MTL::SamplerAddressModeClampToEdge); // never reached: slices overlap
     sampler->setTAddressMode(MTL::SamplerAddressModeClampToEdge);
     r.m_sampler = NS::TransferPtr(r.m_device->newSamplerState(sampler.get()));
 

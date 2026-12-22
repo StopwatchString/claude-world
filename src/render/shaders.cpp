@@ -260,6 +260,14 @@ float3 star_layer(float3 dir, float scale, float density)
     return color;
 }
 
+// Columns a slice of a 2:1 world map owns, given the rows from pole to pole.
+// The rest of its width repeats its neighbours, half on each side, so that
+// filtering never runs out of map at a slice's edge (see texture_loader.h).
+float slice_core(texture2d_array<float> tex, float rows)
+{
+    return 2.0 * rows / float(tex.get_array_size());
+}
+
 // Equirectangular sample from a texture array whose layers are equal
 // west-to-east slices of the map (see texture_loader.h). Gradients come from
 // the lat/lon screen derivatives, with longitude wrapped, so neither the
@@ -270,9 +278,11 @@ float3 sample_equirect(texture2d_array<float> tex, sampler s, float lat, float l
     const float u = clamp(lon / (2.0 * kPi) + 0.5, 0.0, 0.999999) * slices;
     const float v = 0.5 - lat / kPi;
     const float slice = floor(u);
-    const float2 du = dlon / (2.0 * kPi) * slices;
+    const float width = float(tex.get_width());
+    const float core = slice_core(tex, float(tex.get_height()));
+    const float2 du = dlon / (2.0 * kPi) * slices * core / width;
     const float2 dv = -dlat / kPi;
-    return tex.sample(s, float2(u - slice, v), uint(slice), gradient2d(float2(du.x, dv.x), float2(du.y, dv.y))).rgb;
+    return tex.sample(s, float2(0.5 + (u - slice - 0.5) * core / width, v), uint(slice), gradient2d(float2(du.x, dv.x), float2(du.y, dv.y))).rgb;
 }
 
 // ------------------------------------------------------------ terrain
@@ -285,12 +295,13 @@ constant float kSnormKm = 32.767;
 // One level-0 sample (Snorm value) at global column x (wrapped) and row y.
 float terrain_texel(texture2d_array<float> tex, int x, int y)
 {
-    const int slice_w = int(tex.get_width());
+    const int slice_w = int(slice_core(tex, float(tex.get_height() - 1)));
+    const int gutter = (int(tex.get_width()) - slice_w) / 2;
     const int width = slice_w * int(tex.get_array_size());
     x = (x % width + width) % width;
     y = clamp(y, 0, int(tex.get_height()) - 1);
     const int slice = x / slice_w;
-    return tex.read(uint2(x - slice * slice_w, y), uint(slice), 0).r;
+    return tex.read(uint2(x - slice * slice_w + gutter, y), uint(slice), 0).r;
 }
 
 // Ground height (km, exaggerated) under unit direction n. `lod` is
@@ -298,8 +309,8 @@ float terrain_texel(texture2d_array<float> tex, int x, int y)
 float terrain_height(texture2d_array<float> tex, sampler s, float3 n, float lod, float exaggeration)
 {
     const float slices = float(tex.get_array_size());
-    const float slice_w = float(tex.get_width());
     const float h = float(tex.get_height());
+    const float slice_w = slice_core(tex, h - 1.0);
     const float lat = asin(clamp(n.z, -1.0, 1.0));
     const float lon = atan2(n.y, n.x);
     const float x = (lon / (2.0 * kPi) + 0.5) * slice_w * slices; // in samples
@@ -319,7 +330,7 @@ float terrain_height(texture2d_array<float> tex, sampler s, float3 n, float lod,
         return v * kSnormKm * exaggeration;
     }
     const float slice = clamp(floor((x + 0.5) / slice_w), 0.0, slices - 1.0);
-    const float2 uv = float2((x - slice * slice_w + 0.5) / slice_w, (y + 0.5) / h);
+    const float2 uv = float2(0.5 + (x - (slice + 0.5) * slice_w + 0.5) / float(tex.get_width()), (y + 0.5) / h);
     return tex.sample(s, uv, uint(slice), level(max(lod, 0.0))).r * kSnormKm * exaggeration;
 }
 
@@ -427,7 +438,7 @@ TerrainHit march_terrain(float3 ro, float3 rd, float c, float t_sea, float shell
     if (t_sea > 0.0)
         t1 = min(t1, t_sea);
 
-    const float texel_km = 2.0 * kPi * kBottom / (float(tex.get_width()) * float(tex.get_array_size()));
+    const float texel_km = 2.0 * kPi * kBottom / (2.0 * float(tex.get_height() - 1));
     float t = t0;
     float t_prev = t0;
     bool hit = false;

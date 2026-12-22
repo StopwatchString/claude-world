@@ -10,6 +10,10 @@
 
 namespace render {
 
+/// Slices overlap: each repeats a margin of its neighbours' columns (wrapping
+/// around the 180 meridian) so that filtering is seamless where they meet. The
+/// shader derives the margin from the 2:1 shape of the map (`slice_core`).
+
 /// @brief Loads an image file (JPEG, PNG, ...) into an sRGB RGBA8 2D texture
 ///        array with a full mip chain. Images wider than the GPU's 16384
 ///        texel limit are cut into equal vertical slices (west to east), one

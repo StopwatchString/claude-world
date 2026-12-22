@@ -109,7 +109,8 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
   compute kernels; each pixel ray-marches 32 steps for sky and aerial
   perspective. ACES tonemap; `kExposure` in `main.cpp`.
 - Day/night textures are 2D texture arrays: images wider than 16384 are cut
-  into equal west-to-east slices (`texture_loader.cpp`).
+  into west-to-east slices that overlap by 256+ columns, wrapping at 180°
+  (`texture_loader.cpp`), so there is no seam at 0° or 180°.
 - Overlay panel: CoreText-rendered RGBA image (`src/ui/text_panel.cpp`),
   rebuilt 10×/s, drawn as a premultiplied quad in the top-left.
 - Annotations (`src/app/annotations.cpp`), rebuilt every frame on the CPU:
