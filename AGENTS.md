@@ -96,6 +96,11 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
   reaches the pole launches it, tumbles it about its body and lands it
   charred and dead on its back (limp neck, crossed-out eyes, "(dead)" label);
   undo restores it.
+- Fish (`src/app/fish.cpp`): 18 giant koi (110-600 km long), each circling a
+  hand-placed stretch of open sea; pose is a function of the app clock only.
+  The shader (`fish_at`) paints them on the sea surface, so there is no
+  geometry to collide with. While one is visibly on screen the main loop draws
+  at full rate.
 - Always-day (`light_dir.w = 2`): every point is lit by a sun 50° up toward
   the camera's north-west, laid into the local horizontal; no Sun disc.
 - Camera: `app::SurfaceCamera` = focus lat/lon on the surface, heading (0 =
@@ -122,7 +127,7 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
   atlas (`src/ui/glyph_atlas.cpp`); markers are SDF quads. Labels never
   overlap each other, the panel or the reticle.
 - Power: the main loop draws at the display's rate only while the picture
-  changes (`ViewState` in `main.cpp`, blasts, the horse up close) and 0.5 s
+  changes (`ViewState` in `main.cpp`, blasts, the horse up close, fish in view) and 0.5 s
   after; a still picture is redrawn 4x/s, a hidden window never. Anything new
   that alters the picture must be added to `ViewState`, or it will lag.
 - sRGB drawable (shader outputs are linear).

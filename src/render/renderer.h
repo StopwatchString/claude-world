@@ -30,7 +30,7 @@ struct SceneUniforms {
     simd_float4x4 sky_from_world;
     simd_float4 grid;        ///< x = mode, y = width px, z = height px, w = UI scale
     simd_float4 misc;        ///< x = |cam|^2 - R^2 (km^2, precise), y = night light gain
-    simd_float4 terrain;     ///< x = height exaggeration (0 = sea-level sphere), y = top of terrain (km), z = craters
+    simd_float4 terrain;     ///< x = height exaggeration (0 = sea-level sphere), y = top of terrain (km), z = craters, w = fish
     simd_float4 light_dir;   ///< the Sun; w = 2 for always-day lighting, else 1
     simd_float4 aim;         ///< crosshair xy (pixels), z = 1 when detached from the centre
     simd_float4 horse;       ///< horse base relative to the camera (km), w = scale (0 = none)
@@ -39,6 +39,9 @@ struct SceneUniforms {
 
 /// @brief Most craters sent to the GPU per frame (the visible ones).
 constexpr uint32_t kMaxGpuCraters = 32;
+
+/// @brief Most fish sent to the GPU per frame.
+constexpr uint32_t kMaxGpuFish = 32;
 
 /// @brief Per-frame constants for country borders. Layout matches
 ///        `BorderUniforms` in the shader.
@@ -100,6 +103,10 @@ struct FrameParams {
     float horse_scale;          ///< 0 hides the horse
     simd_float3 horse_spin;     ///< rotation axis * angle (radians), world frame
     float horse_char;           ///< 0 pristine .. 1 burnt
+    /// Fish, three float4 each: (unit direction, length km), (unit tangent
+    /// toward the head, tail beat phase) and (linear albedo, koi patches 0..1).
+    /// At most kMaxGpuFish.
+    std::vector<simd_float4> fish;
     float time_seconds;         ///< animation clock
     bool borders;               ///< draw country borders (needs set_borders())
 };

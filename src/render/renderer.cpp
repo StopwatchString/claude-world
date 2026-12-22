@@ -433,6 +433,9 @@ void Renderer::encode(MTL::CommandBuffer* cmd, MTL::Texture* color_target, const
         static_cast<uint32_t>(std::min<size_t>(params.craters.size() / 2, kMaxGpuCraters));
     std::array<simd_float4, 2 * kMaxGpuCraters> crater_data{};
     std::copy_n(params.craters.begin(), crater_count * 2, crater_data.begin());
+    const uint32_t fish_count = static_cast<uint32_t>(std::min<size_t>(params.fish.size() / 3, kMaxGpuFish));
+    std::array<simd_float4, 3 * kMaxGpuFish> fish_data{};
+    std::copy_n(params.fish.begin(), fish_count * 3, fish_data.begin());
     const SceneUniforms u{
         .cam_pos = simd_make_float4(to_float(params.camera_pos), static_cast<float>(altitude)),
         .cam_right = simd_make_float4(to_float(right), tan_y * aspect),
@@ -450,7 +453,7 @@ void Renderer::encode(MTL::CommandBuffer* cmd, MTL::Texture* color_target, const
         .misc = simd_make_float4(static_cast<float>(altitude * (2.0 * kEarthRadiusKm + altitude)), kNightLightGain,
                                  params.time_seconds, 0.0f),
         .terrain = simd_make_float4(exaggeration, m_max_height_km * exaggeration + 0.05f + params.crater_rim_km,
-                                    static_cast<float>(crater_count), 0.0f),
+                                    static_cast<float>(crater_count), static_cast<float>(fish_count)),
         .light_dir = simd_make_float4(simd_normalize(params.sun_dir), params.always_day ? 2.0f : 1.0f),
         .aim = simd_make_float4((params.aim_ndc.x * 0.5f + 0.5f) * static_cast<float>(width),
                                 (0.5f - params.aim_ndc.y * 0.5f) * static_cast<float>(height),
@@ -470,6 +473,7 @@ void Renderer::encode(MTL::CommandBuffer* cmd, MTL::Texture* color_target, const
     enc->setRenderPipelineState(m_scene_pipeline.get());
     enc->setFragmentBytes(&u, sizeof(u), 0);
     enc->setFragmentBytes(crater_data.data(), sizeof(simd_float4) * 2 * std::max<uint32_t>(crater_count, 1), 1);
+    enc->setFragmentBytes(fish_data.data(), sizeof(simd_float4) * 3 * std::max<uint32_t>(fish_count, 1), 7);
     const BorderUniforms borders = border_uniforms(params, m_border_level_count, ui_scale);
     enc->setFragmentBytes(&borders, sizeof(borders), 2);
     if (m_border_level_count > 0) {

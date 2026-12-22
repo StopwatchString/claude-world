@@ -205,7 +205,7 @@ struct SceneUniforms {
     float4x4 sky_from_world; // Earth-fixed -> J2000 celestial rotation
     float4 grid;        // x = mode (0 off, 1 degrees, 2 + minutes/seconds), y = width px, z = height px, w = scale
     float4 misc;        // x = |cam|^2 - kBottom^2 (precise), y = night light gain
-    float4 terrain;     // x = height exaggeration (0 = sea-level sphere), y = top of terrain (km), z = craters
+    float4 terrain;     // x = height exaggeration (0 = sea-level sphere), y = top of terrain (km), z = craters, w = fish
     float4 light_dir;   // the Sun; w = 2: always-day (each point lit by a sun 50 deg up in its NW, no disc)
     float4 aim;         // crosshair: xy pixels, z = 1 when detached from the centre
     float4 horse;       // North Pole horse: xyz base relative to the camera (km), w = scale (0 = none)
@@ -655,6 +655,76 @@ float trace_horse(float3 rd, float4 horse, float3 spin, float time, bool dead, f
     return -1.0;
 }
 
+// ------------------------------------------------------------ the fish
+// Giant koi seen from above through the water: painted on the sea surface,
+// so they never rise into the camera or cover land.
+
+struct FishSample {
+    float3 albedo;
+    float cover; // 0..1
+    float3 lean; // added to the surface normal: rounds the back
+};
+
+// The fish covering the sea at the unit direction `n`. `pixel` = change of n
+// per pixel. `fish`: three float4 each, see FrameParams::fish.
+FishSample fish_at(constant float4* fish, int count, float3 n, float pixel)
+{
+    FishSample out = {float3(0.0), 0.0, float3(0.0)};
+    for (int i = 0; i < count; ++i) {
+        const float4 a = fish[i * 3];
+        const float4 b = fish[i * 3 + 1];
+        const float4 c = fish[i * 3 + 2];
+        const float3 v = (n - a.xyz) * (kBottom / a.w); // in body lengths
+        if (dot(v, v) > 0.4)
+            continue;
+        const float3 left = cross(a.xyz, b.xyz);
+        const float s = 0.5 - dot(v, b.xyz); // 0 nose .. 1 tail tip
+        // The swimming wave runs from head to tail and grows on the way.
+        const float sway = 0.012 + 0.065 * s * s;
+        const float y = dot(v, left) - sway * sin(b.w - 5.5 * s);
+        const float ay = abs(y);
+        const float aa = max(pixel * kBottom / a.w, 1e-4);
+
+        // Signed distances (roughly), in body lengths.
+        const float width = max(0.30 * sqrt(max(s, 0.0)) * (1.0 - s / 0.82), 0.016);
+        const float body = max(max(ay - width, -s), s - 0.84);
+        const float fan = 0.016 + 0.6 * max(s - 0.78, 0.0);
+        const float tail = max(max(ay - fan, 0.78 - s), s - (0.92 + 0.5 * ay)); // forked
+        const float flap = 0.02 * sin(b.w * 2.0 + 1.0);
+        const float2 f = float2(s - 0.33 - flap, ay - 0.135);
+        const float2 g = float2(f.x * 0.77 - f.y * 0.64, f.x * 0.64 + f.y * 0.77);
+        const float pectoral = (length(g / float2(0.035, 0.085)) - 1.0) * 0.035;
+        const float2 h = float2(s - 0.60, ay - 0.06);
+        const float2 k = float2(h.x * 0.77 - h.y * 0.64, h.x * 0.64 + h.y * 0.77);
+        const float pelvic = (length(k / float2(0.02, 0.05)) - 1.0) * 0.02;
+        const float fins = min(tail, min(pectoral, pelvic));
+        const float in_body = 1.0 - smoothstep(-aa, aa, body);
+        const float in_fins = 1.0 - smoothstep(-aa, aa, fins);
+        const float cover = max(in_body, in_fins * 0.75);
+        if (cover <= out.cover)
+            continue;
+
+        const float blotch = sin(s * 13.0 + 5.0 * a.w) + sin(y * 31.0 + s * 7.0 + a.w) * 0.8;
+        float3 back = mix(c.rgb, float3(0.85, 0.82, 0.76), c.w * smoothstep(-0.1, 0.1, blotch));
+        // Scales, once they are a few pixels across.
+        const float2 cell = float2(s * 45.0, y * 45.0);
+        const float row = floor(cell.x);
+        const float2 q = float2(fract(cell.x), fract(cell.y + 0.5 * fmod(row, 2.0)) - 0.5);
+        const float rim = smoothstep(0.12, 0.0, abs(length(q) - 0.6));
+        back *= 1.0 - 0.3 * rim * smoothstep(0.2, 0.28, s) * (1.0 - smoothstep(0.1, 0.3, aa * 45.0));
+        // Dorsal fin: a darker ridge along the back.
+        const float dorsal = max(ay - 0.012, abs(s - 0.42) - 0.15);
+        back *= 1.0 - 0.55 * (1.0 - smoothstep(-aa, aa, dorsal));
+        const float eye = length(float2(s - 0.075, ay - 0.056)) - 0.014;
+        back = mix(back, float3(0.01), 1.0 - smoothstep(-aa, aa, eye));
+        const float rays = 0.8 + 0.2 * sin(y / max(s - 0.7, 0.05) * 40.0);
+        out.albedo = mix(c.rgb * 0.7 * rays, back, in_body);
+        out.cover = cover;
+        out.lean = left * (0.7 * clamp(y / width, -1.0, 1.0) * in_body);
+    }
+    return out;
+}
+
 // Crosshair: ring with a centre dot and four ticks, `s` = UI scale.
 float reticle_mask(float2 c, float s, float ring_r)
 {
@@ -862,6 +932,7 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
                          const device uint* border_cells [[buffer(4)]],
                          const device BorderSegment* border_segments [[buffer(5)]],
                          const device float4* border_colors [[buffer(6)]],
+                         constant float4* fish [[buffer(7)]],
                          sampler samp [[sampler(0)]])
 {
     const float2 size = u.grid.yz;
@@ -1049,6 +1120,11 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
             albedo = mix(albedo, float3(0.34, 0.31, 0.27), ejecta * 0.5);
             albedo = mix(albedo, float3(0.03, 0.026, 0.022), floor_char * 0.6);
         }
+        // Fish: only where the ground is the sea.
+        const float n_pixel = max(length(dfdx(n)), length(dfdy(n)));
+        FishSample swimmer = fish_at(fish, int(u.terrain.w), n, n_pixel);
+        swimmer.cover *= 0.9 * (1.0 - smoothstep(0.0, 0.01, ground_h));
+        albedo = mix(albedo, swimmer.albedo, swimmer.cover);
         const float3 lights = sample_equirect(night_tex, samp, lat, lon, dlat, dlon);
         const float3 gsun = always_day ? local_sun(n, day_heading) : sun;
         const float mu_s = dot(n, gsun);
@@ -1064,9 +1140,15 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
             sun_term = saturate(dot(tn, gsun)) * smoothstep(-0.02, 0.04, mu_s);
             sky_term = 0.5 + 0.5 * dot(tn, n);
         }
+        if (swimmer.cover > 0.0) {
+            const float round_back = saturate(dot(normalize(n + swimmer.lean), gsun)) * smoothstep(-0.02, 0.04, mu_s);
+            sun_term = mix(sun_term, round_back, swimmer.cover);
+        }
         surface = albedo / kPi * (t_sun * sun_term + sky_light * 0.25 * sky_term);
         const float night = 1.0 - smoothstep(-0.12, 0.05, mu_s);
         surface += lights * lights * u.misc.y * night / exposure;
+        // A faint glow, so the fish can be found at night.
+        surface += swimmer.albedo * swimmer.cover * 0.03 * night / exposure;
     }
 
     float3 color = lum + throughput * surface;

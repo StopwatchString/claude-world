@@ -8,6 +8,7 @@
 #include "geo/borders.h"
 #include "geo/country_shapes.h"
 #include "geo/geo.h"
+#include "app/fish.h"
 #include "app/horse.h"
 #include "app/surface_camera.h"
 #include "geo/dms.h"
@@ -289,6 +290,48 @@ void test_horse()
     expect_g("undo saves the horse", app::horse_state(sea, 60.0, 1.0).alive);
 }
 
+void test_fish()
+{
+    // Heads lead: each fish moves the way it faces, along the surface.
+    const std::vector<app::Fish> before = app::school_of_fish(100.0);
+    const std::vector<app::Fish> after = app::school_of_fish(100.1);
+    bool leads = true;
+    for (size_t i = 0; i < before.size(); ++i) {
+        const simd_double3 step = simd_normalize(after[i].dir - before[i].dir);
+        leads = leads && simd_dot(step, before[i].forward) > 0.99 &&
+                std::abs(simd_dot(before[i].dir, before[i].forward)) < 1e-9;
+    }
+    expect_g("fish swim forward", !before.empty() && leads);
+
+    const app::Fish& fish = before.front();
+    const simd_double3 above = fish.dir * (app::kEarthRadiusKm + 3000.0);
+    expect_g("fish in view", app::fish_in_view(fish, above, -fish.dir, 0.5));
+    expect_g("fish behind the camera", !app::fish_in_view(fish, above, fish.dir, 0.5));
+    expect_g("fish behind the Earth", !app::fish_in_view(fish, -above, fish.dir, 0.5));
+
+    const std::optional<geo::ElevationMap> map = geo::ElevationMap::load_etopo1("assets/etopo1_ice_g_i2.bin");
+    if (!map) {
+        std::cout << "fish loops: skipped (no elevation data)\n";
+        return;
+    }
+    // From nose to tail they keep to the sea (small islands aside).
+    std::vector<int32_t> ashore(before.size(), 0);
+    constexpr int32_t kTimes = 600;
+    for (int32_t t = 0; t < kTimes; ++t) {
+        const std::vector<app::Fish> school = app::school_of_fish(static_cast<double>(t));
+        for (size_t i = 0; i < school.size(); ++i)
+            for (const double along : {-0.5, 0.0, 0.5}) {
+                const simd_double3 at =
+                    school[i].dir + school[i].forward * (along * school[i].length_km / app::kEarthRadiusKm);
+                if (map->height_m(geo::from_vector(at)) > 0.0)
+                    ++ashore[i];
+            }
+    }
+    for (size_t i = 0; i < ashore.size(); ++i)
+        expect_g(std::format("fish {} at sea ({} of {} points ashore)", i, ashore[i], 3 * kTimes),
+                 ashore[i] < 3 * kTimes / 100);
+}
+
 /// @brief A square ring, clockwise (the country is on the right).
 std::vector<geo::LatLon> square(const double lat, const double lon, const double size)
 {
@@ -368,6 +411,7 @@ int main()
     test_terrain();
     test_craters();
     test_horse();
+    test_fish();
     test_borders();
     test_ephemeris();
     if (g_failures == 0)
