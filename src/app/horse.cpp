@@ -31,7 +31,7 @@ HorseState horse_state(const Terrain& terrain, const double now_s, const double 
     for (const Crater& c : terrain.craters) {
         const double dist = std::acos(std::clamp(simd_dot(c.dir, pole), -1.0, 1.0)) * kEarthRadiusKm;
         const bool nuke = c.depth_km > kNukeDepthKm;
-        const double reach = nuke ? 3.0 : 2.0 * c.radius_km;
+        const double reach = nuke ? std::max(3.0, 2.0 * c.radius_km) : 2.0 * c.radius_km;
         if (dist > reach)
             continue;
         // Flung away from the blast (any way if it went off right underneath).

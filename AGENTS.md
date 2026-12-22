@@ -88,7 +88,7 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
   its ray passes (a second, crater-free march variant serves other pixels).
 - Explosions (`src/app/blasts.cpp`): effects are analytic in the blast's age
   (no particle state), drawn as Puff (lit lumpy ball) and Glow (additive)
-  marker quads sorted back to front. Charge: size ~2% of the aim distance.
+  marker quads sorted back to front. Charge: crater radius 20% of the aim distance.
   Nuke: fixed ~10 kt look (flash, fireball, stem, rolling cap, base surge,
   ~40 s), shake arriving at the speed of sound.
 - North Pole horse: an SDF in the scene shader (`trace_horse`). Its state

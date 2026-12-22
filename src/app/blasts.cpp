@@ -9,6 +9,8 @@ namespace {
 
 constexpr double kTau = 6.283185307179586;
 constexpr double kChargeLife = 5.0;
+constexpr double kChargeSize = 0.2;       ///< crater radius / aim distance
+constexpr double kChargeMaxDepthKm = 4.4; ///< keeps the rims of huge craters mountain-sized
 constexpr double kNukeLife = 42.0;
 constexpr double kNukeCloudTopKm = 7.0;
 constexpr double kSoundKmPerS = 0.34;
@@ -248,8 +250,9 @@ Crater make_crater(const Weapon weapon, const simd_double3 ground, const double 
     if (weapon == Weapon::Nuke)
         return Crater{.dir = dir, .radius_km = 0.2, .depth_km = 0.05, .scorch_km = 2.5, .created_s = now_s,
                       .grow_s = 1.5};
-    const double radius = std::clamp(distance_km * 0.02, 0.015, 20.0);
-    return Crater{.dir = dir, .radius_km = radius, .depth_km = 0.22 * radius, .scorch_km = 3.2 * radius,
+    const double radius = std::clamp(distance_km * kChargeSize, 0.15, 200.0);
+    return Crater{.dir = dir, .radius_km = radius, .depth_km = std::min(0.22 * radius, kChargeMaxDepthKm),
+                  .scorch_km = 3.2 * radius,
                   .created_s = now_s, .grow_s = 0.25};
 }
 
