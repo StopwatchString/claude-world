@@ -1,5 +1,5 @@
-#ifndef WORLD_RENDERER_GEO_BORDERS_H
-#define WORLD_RENDERER_GEO_BORDERS_H
+#ifndef CLAUDE_WORLD_GEO_BORDERS_H
+#define CLAUDE_WORLD_GEO_BORDERS_H
 
 #include "geo/country_shapes.h"
 
@@ -52,4 +52,4 @@ struct BorderMap {
 
 } // namespace geo
 
-#endif // WORLD_RENDERER_GEO_BORDERS_H
+#endif // CLAUDE_WORLD_GEO_BORDERS_H

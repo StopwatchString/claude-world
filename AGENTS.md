@@ -1,4 +1,4 @@
-# world-renderer — working notes
+# claude-world — working notes
 
 Pure C++23 Metal renderer on macOS, driven by the 2026 Steam Controller.
 Goal: a real-time Earth view (atmosphere, star skybox, Sun and Moon placed
@@ -11,8 +11,8 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
 
 ## Build and run
 
-- First, once per checkout: `scripts/fetch-assets.sh` (≈65 MB into `assets/`,
-  gitignored): JPL `de440s.bsp`, Blue Marble `earth_day_MM.jpg`, Black Marble
+- Map data: `make run` and `make assets` run `scripts/fetch-assets.sh`, which
+  downloads whatever is missing into `assets/` (gitignored): JPL `de440s.bsp`, Blue Marble `earth_day_MM.jpg`, Black Marble
   `earth_night.jpg`, Natural Earth country outlines
   `ne_10m_admin_0_countries.shp/.dbf` (optional), NOAA ETOPO1 ground heights `etopo1_ice_g_i2.bin`
   (≈320 MB download, 467 MB unpacked; optional: without it the Earth is a
@@ -20,9 +20,9 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
   months (`earth_day_MM_hires.jpg`, ≈340 MB total, 2 km/pixel), which the app
   prefers when present. The app runs from the repo root (relative asset paths;
   a worktree can symlink `assets` to the main checkout's).
-- `make` → `build/world-renderer`; `make run`; `make test` (geo, dms, camera,
+- `make` → `build/claude-world`; `make run`; `make test` (geo, dms, camera,
   astro, and DE440s vs JPL Horizons reference values; skipped without assets).
-- `build/world-renderer [--capture out.png] [--bench] [--utc
+- `build/claude-world [--capture out.png] [--bench] [--utc
   2026-12-21T17:00:00Z] [--view lat lon range_km heading_deg tilt_deg]
   [--grid off|degrees|dms] [--borders] [--no-help] [--no-panel] [--no-labels] [--no-markers]
   [--terrain 0|1|2|5|10] [--always-day] [--aim x y] [--fire charge|nuke]
@@ -33,8 +33,9 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
   window also works (Ghostty has Screen Recording permission).
 - Shaders are MSL source compiled at runtime (`src/render/shaders.cpp`), since
   full Xcode (offline `metal` compiler, GPU debugger) is not installed yet.
-- Steam Controller library: separate repo, built via its own Makefile
-  (`SC_DIR`, default `~/dev/steamcontroller-api`). Never copy its code here.
+- Steam Controller library: vendored in `third_party/steamcontroller-api` (see
+  `VENDORED.txt`), built via its own Makefile. Change it in its own repo, then
+  re-copy; `SC_DIR=<path>` builds against another checkout.
   Reading the controller needs the Input Monitoring permission for the
   launching app (e.g. Ghostty).
 - metal-cpp is vendored unmodified in `third_party/metal-cpp` (see

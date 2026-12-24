@@ -1,5 +1,5 @@
-#ifndef WORLD_RENDERER_APP_BLASTS_H
-#define WORLD_RENDERER_APP_BLASTS_H
+#ifndef CLAUDE_WORLD_APP_BLASTS_H
+#define CLAUDE_WORLD_APP_BLASTS_H
 
 #include "app/annotations.h"
 #include "app/terrain.h"
@@ -68,4 +68,4 @@ struct Blast {
 
 } // namespace app
 
-#endif // WORLD_RENDERER_APP_BLASTS_H
+#endif // CLAUDE_WORLD_APP_BLASTS_H

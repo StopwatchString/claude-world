@@ -1,5 +1,5 @@
-#ifndef WORLD_RENDERER_APP_ANNOTATIONS_H
-#define WORLD_RENDERER_APP_ANNOTATIONS_H
+#ifndef CLAUDE_WORLD_APP_ANNOTATIONS_H
+#define CLAUDE_WORLD_APP_ANNOTATIONS_H
 
 #include "app/countries.h"
 #include "app/country_labels.h"
@@ -60,4 +60,4 @@ struct ScreenPoint {
 
 } // namespace app
 
-#endif // WORLD_RENDERER_APP_ANNOTATIONS_H
+#endif // CLAUDE_WORLD_APP_ANNOTATIONS_H

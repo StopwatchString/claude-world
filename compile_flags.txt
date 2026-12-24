@@ -2,6 +2,6 @@
 -std=c++23
 -Isrc
 -Ithird_party/metal-cpp
--I/Users/mspeck/dev/steamcontroller-api/include
+-Ithird_party/steamcontroller-api/include
 -Wall
 -Wextra

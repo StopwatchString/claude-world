@@ -1,5 +1,5 @@
-#ifndef WORLD_RENDERER_APP_FISH_H
-#define WORLD_RENDERER_APP_FISH_H
+#ifndef CLAUDE_WORLD_APP_FISH_H
+#define CLAUDE_WORLD_APP_FISH_H
 
 #include "geo/elevation.h"
 #include "geo/geo.h"
@@ -50,4 +50,4 @@ struct Fish {
 
 } // namespace app
 
-#endif // WORLD_RENDERER_APP_FISH_H
+#endif // CLAUDE_WORLD_APP_FISH_H

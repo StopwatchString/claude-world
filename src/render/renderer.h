@@ -1,5 +1,5 @@
-#ifndef WORLD_RENDERER_RENDER_RENDERER_H
-#define WORLD_RENDERER_RENDER_RENDERER_H
+#ifndef CLAUDE_WORLD_RENDER_RENDERER_H
+#define CLAUDE_WORLD_RENDER_RENDERER_H
 
 #include "Foundation/Foundation.hpp"
 #include "Metal/Metal.hpp"
@@ -289,4 +289,4 @@ private:
 
 } // namespace render
 
-#endif // WORLD_RENDERER_RENDER_RENDERER_H
+#endif // CLAUDE_WORLD_RENDER_RENDERER_H

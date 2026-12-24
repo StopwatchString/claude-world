@@ -1,13 +1,15 @@
-# world-renderer: Metal + Steam Controller, pure C++23 (macOS only).
+# claude-world: Metal + Steam Controller, pure C++23 (macOS only).
 #
-#   make            build build/world-renderer
-#   make run        build and run
+#   make            build build/claude-world
+#   make run        download missing map data, build and run
+#   make assets     download missing map data only (~550 MB on disk;
+#                   scripts/fetch-assets.sh --hires adds sharper imagery)
 #   make test       build and run the unit tests (geo, astro)
 #
-# The Steam Controller library is built from its own repo, kept separate:
-# override SC_DIR if it lives elsewhere (default: ~/dev/steamcontroller-api).
+# The Steam Controller library is vendored; set SC_DIR to build against
+# another checkout of it.
 
-SC_DIR ?= $(HOME)/dev/steamcontroller-api
+SC_DIR ?= third_party/steamcontroller-api
 CXX ?= clang++
 CXXFLAGS ?= -std=c++23 -O2 -g -Wall -Wextra -fno-exceptions
 BUILD := build
@@ -27,23 +29,26 @@ TEST_SRCS := src/geo/geo.cpp src/geo/dms.cpp src/geo/elevation.cpp src/geo/count
 	src/astro/sun_moon.cpp src/app/surface_camera.cpp src/app/terrain.cpp src/app/horse.cpp src/app/fish.cpp tests/tests.cpp
 TEST_OBJS := $(TEST_SRCS:%.cpp=$(BUILD)/test-obj/%.o)
 
-.PHONY: all run test clean FORCE
+.PHONY: all assets run test clean FORCE
 
-all: $(BUILD)/world-renderer
+all: $(BUILD)/claude-world
 
-$(BUILD)/world-renderer: $(OBJS) $(SC_LIB)
+$(BUILD)/claude-world: $(OBJS) $(SC_LIB)
 	$(CXX) $(CXXFLAGS) -o $@ $(OBJS) $(SC_LIB) $(FRAMEWORKS)
 
 $(BUILD)/obj/%.o: src/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -MMD -MP -c $< -o $@
 
-# Delegate to the controller repo's own Makefile so its rules stay in charge.
+# Delegate to the controller library's own Makefile so its rules stay in charge.
 $(SC_LIB): FORCE
 	$(MAKE) -C $(SC_DIR) sc-lib
 
-run: all
-	$(BUILD)/world-renderer
+assets:
+	scripts/fetch-assets.sh
+
+run: all assets
+	$(BUILD)/claude-world
 
 $(BUILD)/test-obj/%.o: %.cpp
 	@mkdir -p $(dir $@)

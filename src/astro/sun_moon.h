@@ -1,5 +1,5 @@
-#ifndef WORLD_RENDERER_ASTRO_SUN_MOON_H
-#define WORLD_RENDERER_ASTRO_SUN_MOON_H
+#ifndef CLAUDE_WORLD_ASTRO_SUN_MOON_H
+#define CLAUDE_WORLD_ASTRO_SUN_MOON_H
 
 #include "astro/spk.h"
 
@@ -26,4 +26,4 @@ struct SunMoon {
 
 } // namespace astro
 
-#endif // WORLD_RENDERER_ASTRO_SUN_MOON_H
+#endif // CLAUDE_WORLD_ASTRO_SUN_MOON_H

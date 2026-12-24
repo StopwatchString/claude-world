@@ -436,7 +436,7 @@ std::vector<ui::PanelLine> panel_lines(const PanelState& s)
 
     std::vector<ui::PanelLine> lines;
     lines.reserve(32);
-    lines.emplace_back(ui::PanelLine{"WORLD RENDERER", title, true});
+    lines.emplace_back(ui::PanelLine{"CLAUDE WORLD", title, true});
     lines.emplace_back(ui::PanelLine{std::format("Time    {}  ({})", format_utc(s.utc), format_offset(s.offset)), text, false});
     lines.emplace_back(ui::PanelLine{std::format("Focus   {}  {}", geo::format_dms(s.camera.focus.lat_deg, true),
                                                  geo::format_dms(s.camera.focus.lon_deg, false)),
@@ -578,7 +578,7 @@ int main(const int argc, const char* const argv[])
 
     const std::optional<Options> options = parse_options(argc, argv);
     if (!options) {
-        std::cerr << "usage: world-renderer [--capture out.png] [--utc YYYY-MM-DDTHH:MM:SSZ] "
+        std::cerr << "usage: claude-world [--capture out.png] [--utc YYYY-MM-DDTHH:MM:SSZ] "
                      "[--view lat lon range_km heading_deg tilt_deg] [--grid off|degrees|dms] [--no-help] [--no-panel] "
                      "[--no-labels] [--no-markers] [--terrain 0|1|2|5|10]\n"
                      "       [--borders] [--always-day] [--aim x y] [--fire charge|nuke] [--blast-age seconds]\n";
@@ -717,7 +717,7 @@ int main(const int argc, const char* const argv[])
         return ok ? 0 : 1;
     }
 
-    std::optional<app::Window> window = app::Window::create("World Renderer", 1280, 800, renderer->layer());
+    std::optional<app::Window> window = app::Window::create("Claude World", 1280, 800, renderer->layer());
     if (!window) {
         std::cerr << "main: failed to create window\n";
         return 1;

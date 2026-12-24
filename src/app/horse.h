@@ -1,5 +1,5 @@
-#ifndef WORLD_RENDERER_APP_HORSE_H
-#define WORLD_RENDERER_APP_HORSE_H
+#ifndef CLAUDE_WORLD_APP_HORSE_H
+#define CLAUDE_WORLD_APP_HORSE_H
 
 #include "app/terrain.h"
 
@@ -23,4 +23,4 @@ struct HorseState {
 
 } // namespace app
 
-#endif // WORLD_RENDERER_APP_HORSE_H
+#endif // CLAUDE_WORLD_APP_HORSE_H

@@ -1,5 +1,5 @@
-#ifndef WORLD_RENDERER_GEO_COUNTRY_SHAPES_H
-#define WORLD_RENDERER_GEO_COUNTRY_SHAPES_H
+#ifndef CLAUDE_WORLD_GEO_COUNTRY_SHAPES_H
+#define CLAUDE_WORLD_GEO_COUNTRY_SHAPES_H
 
 #include "geo/geo.h"
 
@@ -23,4 +23,4 @@ struct CountryShape {
 
 } // namespace geo
 
-#endif // WORLD_RENDERER_GEO_COUNTRY_SHAPES_H
+#endif // CLAUDE_WORLD_GEO_COUNTRY_SHAPES_H

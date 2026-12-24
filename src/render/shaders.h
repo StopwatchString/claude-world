@@ -1,5 +1,5 @@
-#ifndef WORLD_RENDERER_RENDER_SHADERS_H
-#define WORLD_RENDERER_RENDER_SHADERS_H
+#ifndef CLAUDE_WORLD_RENDER_SHADERS_H
+#define CLAUDE_WORLD_RENDER_SHADERS_H
 
 #include <string_view>
 
@@ -11,4 +11,4 @@ namespace render {
 
 } // namespace render
 
-#endif // WORLD_RENDERER_RENDER_SHADERS_H
+#endif // CLAUDE_WORLD_RENDER_SHADERS_H

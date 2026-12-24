@@ -1,5 +1,5 @@
-#ifndef WORLD_RENDERER_APP_WINDOW_H
-#define WORLD_RENDERER_APP_WINDOW_H
+#ifndef CLAUDE_WORLD_APP_WINDOW_H
+#define CLAUDE_WORLD_APP_WINDOW_H
 
 #include <cstdint>
 #include <optional>
@@ -65,4 +65,4 @@ private:
 
 } // namespace app
 
-#endif // WORLD_RENDERER_APP_WINDOW_H
+#endif // CLAUDE_WORLD_APP_WINDOW_H

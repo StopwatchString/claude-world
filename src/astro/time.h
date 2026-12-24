@@ -1,5 +1,5 @@
-#ifndef WORLD_RENDERER_ASTRO_TIME_H
-#define WORLD_RENDERER_ASTRO_TIME_H
+#ifndef CLAUDE_WORLD_ASTRO_TIME_H
+#define CLAUDE_WORLD_ASTRO_TIME_H
 
 #include <chrono>
 
@@ -38,4 +38,4 @@ constexpr double kTtMinusTai = 32.184;
 
 } // namespace astro
 
-#endif // WORLD_RENDERER_ASTRO_TIME_H
+#endif // CLAUDE_WORLD_ASTRO_TIME_H

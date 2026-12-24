@@ -1,5 +1,5 @@
-#ifndef WORLD_RENDERER_RENDER_TEXTURE_LOADER_H
-#define WORLD_RENDERER_RENDER_TEXTURE_LOADER_H
+#ifndef CLAUDE_WORLD_RENDER_TEXTURE_LOADER_H
+#define CLAUDE_WORLD_RENDER_TEXTURE_LOADER_H
 
 #include "Foundation/Foundation.hpp"
 #include "Metal/Metal.hpp"
@@ -32,4 +32,4 @@ namespace render {
 
 } // namespace render
 
-#endif // WORLD_RENDERER_RENDER_TEXTURE_LOADER_H
+#endif // CLAUDE_WORLD_RENDER_TEXTURE_LOADER_H

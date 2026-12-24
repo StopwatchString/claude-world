@@ -1,5 +1,5 @@
-#ifndef WORLD_RENDERER_APP_COUNTRY_LABELS_H
-#define WORLD_RENDERER_APP_COUNTRY_LABELS_H
+#ifndef CLAUDE_WORLD_APP_COUNTRY_LABELS_H
+#define CLAUDE_WORLD_APP_COUNTRY_LABELS_H
 
 #include "app/countries.h"
 #include "render/renderer.h"
@@ -43,4 +43,4 @@ struct CountryNames {
 
 } // namespace app
 
-#endif // WORLD_RENDERER_APP_COUNTRY_LABELS_H
+#endif // CLAUDE_WORLD_APP_COUNTRY_LABELS_H

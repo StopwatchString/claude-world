@@ -1,5 +1,5 @@
-#ifndef WORLD_RENDERER_APP_TERRAIN_H
-#define WORLD_RENDERER_APP_TERRAIN_H
+#ifndef CLAUDE_WORLD_APP_TERRAIN_H
+#define CLAUDE_WORLD_APP_TERRAIN_H
 
 #include "geo/elevation.h"
 #include "geo/geo.h"
@@ -67,4 +67,4 @@ int32_t step_timeline(EditTimeline& timeline, int32_t steps);
 
 } // namespace app
 
-#endif // WORLD_RENDERER_APP_TERRAIN_H
+#endif // CLAUDE_WORLD_APP_TERRAIN_H

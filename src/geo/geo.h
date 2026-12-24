@@ -1,5 +1,5 @@
-#ifndef WORLD_RENDERER_GEO_GEO_H
-#define WORLD_RENDERER_GEO_GEO_H
+#ifndef CLAUDE_WORLD_GEO_GEO_H
+#define CLAUDE_WORLD_GEO_GEO_H
 
 #include <simd/simd.h>
 
@@ -44,4 +44,4 @@ struct LatLon {
 
 } // namespace geo
 
-#endif // WORLD_RENDERER_GEO_GEO_H
+#endif // CLAUDE_WORLD_GEO_GEO_H

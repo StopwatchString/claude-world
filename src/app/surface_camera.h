@@ -1,5 +1,5 @@
-#ifndef WORLD_RENDERER_APP_SURFACE_CAMERA_H
-#define WORLD_RENDERER_APP_SURFACE_CAMERA_H
+#ifndef CLAUDE_WORLD_APP_SURFACE_CAMERA_H
+#define CLAUDE_WORLD_APP_SURFACE_CAMERA_H
 
 #include "app/terrain.h"
 #include "geo/geo.h"
@@ -60,4 +60,4 @@ struct CameraPose {
 
 } // namespace app
 
-#endif // WORLD_RENDERER_APP_SURFACE_CAMERA_H
+#endif // CLAUDE_WORLD_APP_SURFACE_CAMERA_H

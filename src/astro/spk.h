@@ -1,5 +1,5 @@
-#ifndef WORLD_RENDERER_ASTRO_SPK_H
-#define WORLD_RENDERER_ASTRO_SPK_H
+#ifndef CLAUDE_WORLD_ASTRO_SPK_H
+#define CLAUDE_WORLD_ASTRO_SPK_H
 
 #include <simd/simd.h>
 
@@ -76,4 +76,4 @@ private:
 
 } // namespace astro
 
-#endif // WORLD_RENDERER_ASTRO_SPK_H
+#endif // CLAUDE_WORLD_ASTRO_SPK_H

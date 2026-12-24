@@ -1,5 +1,5 @@
-#ifndef WORLD_RENDERER_GEO_ELEVATION_H
-#define WORLD_RENDERER_GEO_ELEVATION_H
+#ifndef CLAUDE_WORLD_GEO_ELEVATION_H
+#define CLAUDE_WORLD_GEO_ELEVATION_H
 
 #include "geo/geo.h"
 
@@ -72,4 +72,4 @@ private:
 
 } // namespace geo
 
-#endif // WORLD_RENDERER_GEO_ELEVATION_H
+#endif // CLAUDE_WORLD_GEO_ELEVATION_H

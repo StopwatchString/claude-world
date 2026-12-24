@@ -1,5 +1,5 @@
-#ifndef WORLD_RENDERER_GEO_DMS_H
-#define WORLD_RENDERER_GEO_DMS_H
+#ifndef CLAUDE_WORLD_GEO_DMS_H
+#define CLAUDE_WORLD_GEO_DMS_H
 
 #include <string>
 
@@ -26,4 +26,4 @@ namespace geo {
 
 } // namespace geo
 
-#endif // WORLD_RENDERER_GEO_DMS_H
+#endif // CLAUDE_WORLD_GEO_DMS_H

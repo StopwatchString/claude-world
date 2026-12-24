@@ -1,5 +1,5 @@
-#ifndef WORLD_RENDERER_UI_TEXT_PANEL_H
-#define WORLD_RENDERER_UI_TEXT_PANEL_H
+#ifndef CLAUDE_WORLD_UI_TEXT_PANEL_H
+#define CLAUDE_WORLD_UI_TEXT_PANEL_H
 
 #include "render/renderer.h"
 
@@ -25,4 +25,4 @@ struct PanelLine {
 
 } // namespace ui
 
-#endif // WORLD_RENDERER_UI_TEXT_PANEL_H
+#endif // CLAUDE_WORLD_UI_TEXT_PANEL_H

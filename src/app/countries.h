@@ -1,5 +1,5 @@
-#ifndef WORLD_RENDERER_APP_COUNTRIES_H
-#define WORLD_RENDERER_APP_COUNTRIES_H
+#ifndef CLAUDE_WORLD_APP_COUNTRIES_H
+#define CLAUDE_WORLD_APP_COUNTRIES_H
 
 #include "geo/borders.h"
 #include "geo/elevation.h"
@@ -56,4 +56,4 @@ struct Countries {
 
 } // namespace app
 
-#endif // WORLD_RENDERER_APP_COUNTRIES_H
+#endif // CLAUDE_WORLD_APP_COUNTRIES_H

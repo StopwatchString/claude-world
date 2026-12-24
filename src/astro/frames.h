@@ -1,5 +1,5 @@
-#ifndef WORLD_RENDERER_ASTRO_FRAMES_H
-#define WORLD_RENDERER_ASTRO_FRAMES_H
+#ifndef CLAUDE_WORLD_ASTRO_FRAMES_H
+#define CLAUDE_WORLD_ASTRO_FRAMES_H
 
 #include <simd/simd.h>
 
@@ -21,4 +21,4 @@ namespace astro {
 
 } // namespace astro
 
-#endif // WORLD_RENDERER_ASTRO_FRAMES_H
+#endif // CLAUDE_WORLD_ASTRO_FRAMES_H
