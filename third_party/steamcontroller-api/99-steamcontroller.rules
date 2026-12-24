@@ -1,0 +1,5 @@
+# Steam Controller (Valve, 28DE:1302) — native access
+# Install: sudo cp 99-steamcontroller.rules /etc/udev/rules.d/
+#          sudo udevadm control --reload-rules && sudo udevadm trigger
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="28de", MODE="0660", GROUP="input", TAG+="uaccess"
+SUBSYSTEM=="input",  ATTRS{idVendor}=="28de", MODE="0660", GROUP="input", TAG+="uaccess"
