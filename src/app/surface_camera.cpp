@@ -34,6 +34,43 @@ SurfaceCamera shift(const SurfaceCamera& camera, const double dlon_deg, const do
     return out;
 }
 
+/// Beyond the first latitude panning starts to turn the heading so the view
+/// keeps its orientation; beyond the second it does so fully.
+constexpr double kPolarStartDeg = 70.0;
+constexpr double kPolarFullDeg = 80.0;
+
+/// @brief Splits a screen-relative move into (east, north).
+simd_double2 to_east_north(const SurfaceCamera& camera, const double right, const double up)
+{
+    const double heading = geo::to_radians(camera.heading_deg);
+    return simd_make_double2(right * std::cos(heading) + up * std::sin(heading),
+                             -right * std::sin(heading) + up * std::cos(heading));
+}
+
+/// @brief Moves the focus along a great circle, carrying the view direction
+///        along, so nothing special happens at the pole itself.
+SurfaceCamera glide(const SurfaceCamera& camera, const simd_double2 east_north_km)
+{
+    const double distance_km = simd_length(east_north_km);
+    if (distance_km <= 0.0)
+        return camera;
+    const Enu from = enu_at(camera.focus);
+    const double heading = geo::to_radians(camera.heading_deg);
+    const simd_double3 facing = from.north * std::cos(heading) + from.east * std::sin(heading);
+    const simd_double3 along = (from.east * east_north_km.x + from.north * east_north_km.y) / distance_km;
+    const double angle = distance_km / kEarthRadiusKm;
+    const simd_double3 along_after = along * std::cos(angle) - from.up * std::sin(angle);
+    const simd_double3 facing_after = facing + (along_after - along) * simd_dot(facing, along);
+
+    SurfaceCamera out = camera;
+    out.focus = geo::from_vector(from.up * std::cos(angle) + along * std::sin(angle));
+    const Enu to = enu_at(out.focus);
+    const double carried = geo::to_degrees(std::atan2(simd_dot(facing_after, to.east), simd_dot(facing_after, to.north)));
+    const double t = std::clamp((std::fabs(camera.focus.lat_deg) - kPolarStartDeg) / (kPolarFullDeg - kPolarStartDeg), 0.0, 1.0);
+    out.heading_deg += geo::wrap_longitude(carried - camera.heading_deg) * t * t * (3.0 - 2.0 * t);
+    return out;
+}
+
 } // namespace
 
 CameraPose pose(const SurfaceCamera& camera)
@@ -90,24 +127,27 @@ SurfaceCamera constrain(const SurfaceCamera& camera, const Terrain& terrain)
     return out;
 }
 
-SurfaceCamera pan_km(const SurfaceCamera& camera, const double right_km, const double up_km)
+SurfaceCamera pan_km(const SurfaceCamera& camera, const double right_km, const double up_km,
+                     const std::optional<double> max_turn_deg)
 {
-    const double heading = geo::to_radians(camera.heading_deg);
-    const double east_km = right_km * std::cos(heading) + up_km * std::sin(heading);
-    const double north_km = -right_km * std::sin(heading) + up_km * std::cos(heading);
-    const double cos_lat = std::max(std::cos(geo::to_radians(camera.focus.lat_deg)), 1e-6);
-    return shift(camera, geo::to_degrees(east_km / (kEarthRadiusKm * cos_lat)), geo::to_degrees(north_km / kEarthRadiusKm));
+    const simd_double2 move = to_east_north(camera, right_km, up_km);
+    if (!max_turn_deg && std::fabs(camera.focus.lat_deg) > kPolarStartDeg)
+        return glide(camera, move);
+    const double lat = geo::to_radians(camera.focus.lat_deg);
+    double dlon_deg = geo::to_degrees(move.x / (kEarthRadiusKm * std::max(std::cos(lat), 1e-6)));
+    if (max_turn_deg) {
+        // Following a parallel turns the view by dlon * sin(lat).
+        const double limit = *max_turn_deg / std::max(std::fabs(std::sin(lat)), 1e-6);
+        dlon_deg = std::clamp(dlon_deg, -limit, limit);
+    }
+    return shift(camera, dlon_deg, geo::to_degrees(move.y / kEarthRadiusKm));
 }
 
 SurfaceCamera step_grid(const SurfaceCamera& camera, const int32_t steps_x, const int32_t steps_y,
                         const double step_deg)
 {
-    const double heading = geo::to_radians(camera.heading_deg);
-    const double sx = static_cast<double>(steps_x);
-    const double sy = static_cast<double>(steps_y);
-    const double east = sx * std::cos(heading) + sy * std::sin(heading);
-    const double north = -sx * std::sin(heading) + sy * std::cos(heading);
-    return shift(camera, east * step_deg, north * step_deg);
+    const simd_double2 steps = to_east_north(camera, static_cast<double>(steps_x), static_cast<double>(steps_y));
+    return shift(camera, steps.x * step_deg, steps.y * step_deg);
 }
 
 } // namespace app

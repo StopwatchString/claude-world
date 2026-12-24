@@ -1,21 +1,21 @@
 #ifndef CLAUDE_WORLD_RENDER_RENDERER_H
 #define CLAUDE_WORLD_RENDER_RENDERER_H
 
-#include "Foundation/Foundation.hpp"
-#include "Metal/Metal.hpp"
-#include "QuartzCore/QuartzCore.hpp"
-
 #include "geo/borders.h"
 #include "geo/elevation.h"
+#include "render/world_map.h"
 
 #include <simd/simd.h>
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
+
+struct SDL_Window;
 
 namespace render {
 
@@ -35,6 +35,9 @@ struct SceneUniforms {
     simd_float4 aim;         ///< crosshair xy (pixels), z = 1 when detached from the centre
     simd_float4 horse;       ///< horse base relative to the camera (km), w = scale (0 = none)
     simd_float4 horse_spin;  ///< xyz = rotation axis * angle (radians), w = char 0..1
+    simd_float4 day_dims;    ///< map texture sizes: x = slice width, y = height, z = slices
+    simd_float4 night_dims;
+    simd_float4 height_dims;
 };
 
 /// @brief Most craters sent to the GPU per frame (the visible ones).
@@ -46,7 +49,7 @@ constexpr uint32_t kMaxGpuFish = 1024;
 /// @brief Per-frame constants for country borders. Layout matches
 ///        `BorderUniforms` in the shader.
 struct BorderUniforms {
-    simd_int4 origin;  ///< point below the camera: lon, lat (geo::to_angle_units); z = levels, 0 = borders off
+    simd_int4 origin;  ///< point below the camera: lon, lat (geo::to_angle_units); z = levels, 0 = borders off; w = where border_cells' segment lists start
     simd_float4 east;  ///< local axes at that point; w = line half width (pixels)
     simd_float4 north; ///< w = camera distance from the Earth's centre (km)
     simd_float4 up;    ///< w = cos(latitude)
@@ -109,13 +112,6 @@ struct FrameParams {
     std::vector<simd_float4> fish;
     float time_seconds;         ///< animation clock
     bool borders;               ///< draw country borders (needs set_borders())
-};
-
-/// @brief A CPU-side RGBA8 image, premultiplied alpha, sRGB, top row first.
-struct RgbaImage {
-    uint32_t width;
-    uint32_t height;
-    std::vector<uint8_t> pixels;
 };
 
 /// @brief A CPU-side 8-bit coverage image, top row first.
@@ -188,19 +184,24 @@ struct Annotations {
     std::vector<GlyphQuad> glyphs;
 };
 
-/// @brief Image files the renderer needs.
-struct RendererAssets {
-    std::string day_texture;   ///< equirectangular Earth surface
-    std::string night_texture; ///< equirectangular city lights
+/// @brief Size and scale of a frame.
+struct FrameSize {
+    uint32_t width;    ///< pixels
+    uint32_t height;
+    float ui_scale;    ///< pixels per point
+    float scene_scale; ///< resolution of the ray-traced scene, 0..1 of the frame's; text and markers stay sharp
 };
 
-/// @brief Owns the Metal objects; ray traces the Earth, Moon, sky and
-///        atmosphere in one full-screen pass and draws a text overlay.
+/// @brief Draws with SDL's GPU API (Direct3D 12, Vulkan or Metal): ray traces
+///        the Earth, Moon, sky and atmosphere in one full-screen pass, then
+///        annotations, then Dear ImGui's draw data if there is any.
 class Renderer final {
 public:
-    /// @brief Creates the device, layer, pipelines, LUTs and textures.
+    /// @brief Creates the device, pipelines and atmosphere tables.
+    /// @param window Window to draw to; null to only capture() and benchmark().
+    ///        Must outlive the renderer.
     /// @return nullopt (with a message on stderr) if setup fails.
-    [[nodiscard]] static std::optional<Renderer> create(const RendererAssets& assets);
+    [[nodiscard]] static std::optional<Renderer> create(SDL_Window* window);
 
     ~Renderer();
 
@@ -210,11 +211,36 @@ public:
     Renderer(Renderer&& other) noexcept;
     Renderer& operator=(Renderer&& other) noexcept;
 
-    /// @brief Replaces the day-side surface texture (e.g. on a month change).
-    /// @return false (keeping the old texture) if the file cannot be loaded.
-    [[nodiscard]] bool set_day_texture(const std::string& path);
+    /// @brief Name of the graphics API in use, e.g. "vulkan".
+    [[nodiscard]] std::string_view driver() const;
 
-    /// @brief Uploads ground heights for terrain rendering.
+    /// @brief True if color maps should be built compressed.
+    [[nodiscard]] bool compressed_maps() const;
+
+    /// @brief Hooks Dear ImGui up to this renderer. Call shutdown_imgui()
+    ///        before destroying either.
+    [[nodiscard]] bool init_imgui();
+    void shutdown_imgui();
+    void begin_imgui_frame();
+
+    /// @brief Uploads the city lights.
+    /// @return false if the texture cannot be created.
+    [[nodiscard]] bool set_night_map(WorldMap&& map);
+
+    /// @brief Replaces the day-side surface at once.
+    /// @return false (keeping the old map) if the texture cannot be created.
+    [[nodiscard]] bool set_day_map(WorldMap&& map);
+
+    /// @brief Replaces the day-side surface over the next frames, a piece per
+    ///        draw_frame(), so the picture does not stutter. The old map stays
+    ///        until the new one is complete.
+    void stream_day_map(WorldMap&& map);
+
+    /// @brief True while stream_day_map() is still at work.
+    [[nodiscard]] bool streaming() const;
+
+    /// @brief Uploads ground heights for terrain rendering, at half the detail
+    ///        if the GPU is short of memory.
     /// @return false if the texture cannot be created.
     [[nodiscard]] bool set_elevation(const geo::ElevationMap& map);
 
@@ -229,62 +255,28 @@ public:
     /// @brief Replaces the glyph atlas used by annotation text.
     void set_glyph_atlas(const AlphaImage& atlas);
 
-    /// @brief Replaces the overlay panel image (drawn at the top-left).
-    void set_overlay(const RgbaImage& image);
+    /// @brief Draws one frame to the window. Waits for the display, so it
+    ///        paces to it.
+    void draw_frame(const FrameParams& params, const Annotations& annotations, const FrameSize& size);
 
-    /// @brief The layer to attach to a window's content view.
-    [[nodiscard]] CA::MetalLayer* layer() const;
-
-    /// @brief Draws one frame at the given drawable size (pixels). Waits for
-    ///        the next drawable, so it paces to the display.
-    /// @param ui_scale Backing scale factor (pixels per point).
-    void draw_frame(const FrameParams& params, const Annotations& annotations, uint32_t width, uint32_t height,
-                    float ui_scale);
+    /// @brief Draws a black window with only Dear ImGui on it.
+    void draw_ui_only();
 
     /// @brief Renders one frame offscreen and writes it as a PNG.
     /// @return true if the file was written.
-    [[nodiscard]] bool capture_png(const FrameParams& params, const Annotations& annotations, uint32_t width,
-                                   uint32_t height, float ui_scale, const std::string& path);
+    [[nodiscard]] bool capture_png(const FrameParams& params, const Annotations& annotations, const FrameSize& size,
+                                   const std::string& path);
 
-    /// @brief Renders `frames` offscreen frames and returns the average GPU
-    ///        time per frame in milliseconds.
-    [[nodiscard]] double benchmark(const FrameParams& params, uint32_t width, uint32_t height, uint32_t frames);
+    /// @brief Renders `frames` offscreen frames and returns the average time
+    ///        per frame in milliseconds.
+    [[nodiscard]] double benchmark(const FrameParams& params, const FrameSize& size, uint32_t frames);
 
 private:
-    Renderer(); ///< only create() builds a Renderer
+    struct Gpu; ///< all SDL objects
 
-    /// @brief Builds the transmittance and multiple-scattering LUTs.
-    [[nodiscard]] bool build_luts(MTL::Library* library);
+    explicit Renderer(std::unique_ptr<Gpu>&& gpu);
 
-    /// @brief Encodes the scene, annotations and overlay into `cmd`,
-    ///        targeting `color`.
-    void encode(MTL::CommandBuffer* cmd, MTL::Texture* color, const FrameParams& params,
-                const Annotations& annotations, uint32_t width, uint32_t height, float ui_scale);
-
-    NS::SharedPtr<MTL::Device> m_device;
-    NS::SharedPtr<MTL::CommandQueue> m_queue;
-    NS::SharedPtr<CA::MetalLayer> m_layer;
-    NS::SharedPtr<MTL::RenderPipelineState> m_scene_pipeline;
-    NS::SharedPtr<MTL::RenderPipelineState> m_overlay_pipeline;
-    NS::SharedPtr<MTL::RenderPipelineState> m_marker_pipeline;
-    NS::SharedPtr<MTL::RenderPipelineState> m_glyph_pipeline;
-    NS::SharedPtr<MTL::RenderPipelineState> m_label_pipeline;
-    NS::SharedPtr<MTL::Texture> m_glyph_atlas;
-    NS::SharedPtr<MTL::Texture> m_label_atlas;
-    NS::SharedPtr<MTL::Buffer> m_border_levels;
-    NS::SharedPtr<MTL::Buffer> m_border_cells;
-    NS::SharedPtr<MTL::Buffer> m_border_segments;
-    NS::SharedPtr<MTL::Buffer> m_border_colors; ///< entry 0 = no country (transparent)
-    int32_t m_border_level_count = 0;
-    NS::SharedPtr<MTL::Texture> m_height;
-    NS::SharedPtr<MTL::Texture> m_height_max; ///< 1-degree dilated maxima (march acceleration)
-    float m_max_height_km = 0.0f;
-    NS::SharedPtr<MTL::SamplerState> m_sampler;
-    NS::SharedPtr<MTL::Texture> m_transmittance;
-    NS::SharedPtr<MTL::Texture> m_multiscatter;
-    NS::SharedPtr<MTL::Texture> m_day;
-    NS::SharedPtr<MTL::Texture> m_night;
-    NS::SharedPtr<MTL::Texture> m_overlay;
+    std::unique_ptr<Gpu> m_gpu;
 };
 
 } // namespace render

@@ -1,6 +1,7 @@
 // Minimal self-contained unit tests for the non-GPU code (no framework
 // dependency): geo conversions, astro time, and the sphere mesh.
 
+#include "assets/assets.h"
 #include "astro/frames.h"
 #include "astro/spk.h"
 #include "astro/sun_moon.h"
@@ -13,6 +14,9 @@
 #include "app/surface_camera.h"
 #include "geo/dms.h"
 #include "geo/elevation.h"
+#include "app/render_scale.h"
+#include "input/input.h"
+#include "render/world_map.h"
 
 #include <simd/simd.h>
 
@@ -20,6 +24,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <format>
 #include <iostream>
 #include <optional>
@@ -137,6 +142,32 @@ void test_camera()
     // Panning 111.195 km north moves ~1 degree of latitude.
     const app::SurfaceCamera panned = app::pan_km(top, 0.0, 111.19492664);
     expect_near_g("pan north", panned.focus.lat_deg, 41.0, 1e-6);
+    // Panning sideways stays on the parallel with north up.
+    const app::SurfaceCamera sideways = app::pan_km(top, 100.0, 0.0);
+    expect_near_g("pan east keeps latitude", sideways.focus.lat_deg, 40.0, 1e-9);
+    expect_near_g("pan east keeps heading", sideways.heading_deg, 0.0, 1e-9);
+
+    // Holding a direction across a pole glides straight over it: from one
+    // frame to the next the view never turns by more than the ground moved.
+    for (const double pole : {1.0, -1.0}) {
+        app::SurfaceCamera polar = top;
+        polar.focus = {.lat_deg = pole * 85.0, .lon_deg = 30.0};
+        double worst = 1.0;
+        for (int32_t i = 0; i < 200; ++i) {
+            const app::SurfaceCamera next = app::constrain(app::pan_km(polar, 0.5, pole * 10.0), sea);
+            worst = std::min(worst, simd_dot(app::pose(polar).up, app::pose(next).up));
+            polar = next;
+        }
+        expect_g("no spin at the pole", worst > std::cos(geo::to_radians(0.2)));
+        expect_g("crossed the pole", pole * polar.focus.lat_deg < 80.0 && std::fabs(polar.focus.lon_deg - 30.0) > 90.0);
+        // With north locked the turn is limited instead.
+        polar.focus.lat_deg = pole * 90.0;
+        polar = app::constrain(polar, sea);
+        polar.heading_deg = 0.0;
+        const app::SurfaceCamera locked = app::pan_km(polar, 500.0, 0.0, 1.5);
+        expect_near_g("locked turn limit", geo::wrap_longitude(locked.focus.lon_deg - polar.focus.lon_deg), 1.5, 1e-6);
+        expect_near_g("locked heading", locked.heading_deg, 0.0, 1e-9);
+    }
 }
 
 /// @brief Right ascension / declination (degrees) of a vector.
@@ -150,7 +181,8 @@ geo::LatLon ra_dec(const simd_double3 v)
 /// Reference values: Horizons API, 2026-12-21 (fetched 2026-12-21).
 void test_ephemeris()
 {
-    const std::optional<astro::SpkFile> spk = astro::SpkFile::open("assets/de440s.bsp");
+    const std::optional<assets::Blob> file = assets::load("de440s.bsp");
+    const std::optional<astro::SpkFile> spk = file ? astro::SpkFile::parse(file->bytes()) : std::nullopt;
     if (!spk) {
         std::cout << "SKIP ephemeris tests: assets/de440s.bsp missing (scripts/fetch-assets.sh)\n";
         return;
@@ -195,19 +227,26 @@ void test_ephemeris()
 
 } // namespace
 
+/// @brief The real ground heights, if they have been downloaded.
+std::optional<geo::ElevationMap> load_etopo1()
+{
+    std::optional<std::vector<int16_t>> heights = assets::load_heights();
+    return heights ? geo::ElevationMap::from_samples(21600, 10801, std::move(*heights)) : std::nullopt;
+}
+
 void test_terrain()
 {
     // 8 x 5 lattice: lon -180, -135, ... 135; lat 90, 45, 0, -45, -90.
     std::vector<int16_t> samples(8 * 5, 3000);
     samples[2 * 8 + 4] = -500; // lat 0, lon 0: below sea level -> clamped to 0
-    const std::optional<geo::ElevationMap> map = geo::ElevationMap::from_samples(8, 5, samples);
+    const std::optional<geo::ElevationMap> map = geo::ElevationMap::from_samples(8, 5, std::vector<int16_t>(samples));
     expect_g("map built", map.has_value());
     if (!map)
         return;
     expect_near_g("clamped", map->height_m({.lat_deg = 0.0, .lon_deg = 0.0}), 0.0, 1e-9);
     expect_near_g("bilinear", map->height_m({.lat_deg = 0.0, .lon_deg = 22.5}), 1500.0, 1e-6);
     expect_near_g("wraps 180", map->height_m({.lat_deg = 0.0, .lon_deg = 179.0}), 3000.0, 1e-6);
-    expect_g("bad size", !geo::ElevationMap::from_samples(8, 4, samples).has_value());
+    expect_g("bad size", !geo::ElevationMap::from_samples(8, 4, std::vector<int16_t>(samples)).has_value());
 
     // On a 3 km plateau the focus sits on the ground and the camera stays
     // above it, even looking along the ground from 100 m.
@@ -221,7 +260,7 @@ void test_terrain()
     const app::Terrain doubled{.map = &*map, .exaggeration = 2.0, .craters = {}};
     expect_near_g("exaggeration", app::ground_km(doubled, {.lat_deg = 60.0, .lon_deg = -150.0}), 6.0, 1e-9);
 
-    const std::optional<geo::ElevationMap> etopo = geo::ElevationMap::load_etopo1("assets/etopo1_ice_g_i2.bin");
+    const std::optional<geo::ElevationMap> etopo = load_etopo1();
     if (!etopo) {
         std::cout << "SKIP ETOPO1 tests: assets/etopo1_ice_g_i2.bin missing (scripts/fetch-assets.sh)\n";
         return;
@@ -238,7 +277,7 @@ void test_craters()
     // A crater on a 3 km plateau: bowl bottom = 3 km - depth, rim raised,
     // and a downward ray from above lands in the bowl.
     std::vector<int16_t> samples(8 * 5, 3000);
-    const std::optional<geo::ElevationMap> map = geo::ElevationMap::from_samples(8, 5, samples);
+    const std::optional<geo::ElevationMap> map = geo::ElevationMap::from_samples(8, 5, std::vector<int16_t>(samples));
     if (!map)
         return;
     const geo::LatLon at{.lat_deg = 45.0, .lon_deg = -135.0};
@@ -314,7 +353,7 @@ void test_fish()
     expect_g("fish behind the camera", !app::fish_in_view(fish, above, fish.dir, 0.5));
     expect_g("fish behind the Earth", !app::fish_in_view(fish, -above, fish.dir, 0.5));
 
-    const std::optional<geo::ElevationMap> map = geo::ElevationMap::load_etopo1("assets/etopo1_ice_g_i2.bin");
+    const std::optional<geo::ElevationMap> map = load_etopo1();
     if (!map) {
         std::cout << "stocked oceans: skipped (no elevation data)\n";
         return;
@@ -349,7 +388,7 @@ std::set<std::array<uint32_t, 5>> level_segments(const geo::BorderMap& map, cons
     const geo::BorderLevel& grid = map.levels[level];
     std::set<std::array<uint32_t, 5>> out;
     for (uint32_t i = map.cell_starts[grid.first_cell]; i < map.cell_starts[grid.first_cell + grid.columns * grid.rows]; ++i) {
-        const geo::BorderSegment& s = map.segments[i];
+        const geo::BorderSegment& s = map.segments[map.cell_segments[i]];
         out.insert({static_cast<uint32_t>(s.lon0), static_cast<uint32_t>(s.lat0), static_cast<uint32_t>(s.lon1),
                     static_cast<uint32_t>(s.lat1), s.countries});
     }
@@ -376,8 +415,10 @@ void test_borders()
         expect_g(std::format("1 shared line at level {}", level), shared == 1);
     }
 
+    const std::optional<assets::Blob> shp = assets::load("ne_10m_admin_0_countries.shp");
+    const std::optional<assets::Blob> dbf = assets::load("ne_10m_admin_0_countries.dbf");
     const std::optional<std::vector<geo::CountryShape>> world =
-        geo::load_country_shapes("assets/ne_10m_admin_0_countries");
+        shp && dbf ? geo::parse_country_shapes(shp->bytes(), dbf->bytes()) : std::nullopt;
     if (!world) {
         std::cout << "skipping country tests (no assets)\n";
         return;
@@ -407,9 +448,122 @@ void test_borders()
     }
 }
 
+/// @brief The gamepad's two sets of actions, and time repeating while held.
+void test_gamepad()
+{
+    using input::Control;
+    input::Repeat back{};
+    input::Repeat forward{};
+    const auto act = [&](const uint32_t held, const uint32_t previous) {
+        input::PadView pad{};
+        pad.connected = true;
+        pad.held = held;
+        return input::gamepad_actions(pad, previous, back, forward, 0.1f);
+    };
+    const uint32_t lb = input::control_bit(Control::LeftBumper);
+    const auto bit = [](const Control c) { return input::control_bit(c); };
+    expect_g("B undoes", act(bit(Control::East), 0).edit_steps == -1);
+    expect_g("LB+B redoes", act(lb | bit(Control::East), lb).edit_steps == 1);
+    expect_g("a held button acts once", act(bit(Control::East), bit(Control::East)).edit_steps == 0);
+    expect_g("A fires with and without LB",
+             act(bit(Control::South), 0).fire_charge && act(lb | bit(Control::South), lb).fire_charge);
+    expect_g("LB aims", act(lb, 0).aim_held && !act(0, 0).aim_held);
+    expect_g("D-pad up", act(bit(Control::DpadUp), 0).toggle_borders && !act(bit(Control::DpadUp), 0).live_time);
+    expect_g("LB+D-pad up", act(lb | bit(Control::DpadUp), lb).live_time);
+    expect_g("LB+D-pad right", act(lb | bit(Control::DpadRight), lb).time_scale_change == 1);
+    int32_t steps = 0;
+    for (int32_t i = 0; i < 10; ++i)
+        steps += act(bit(Control::DpadRight), bit(Control::DpadRight)).time_steps;
+    expect_g("time repeats while held", steps > 5 && steps < 20);
+}
+
+/// @brief A pretend controller, through SDL's own mapping.
+void test_virtual_gamepad()
+{
+    if (!SDL_Init(SDL_INIT_GAMEPAD)) {
+        std::cout << "SKIP virtual gamepad: " << SDL_GetError() << '\n';
+        return;
+    }
+    {
+        SDL_VirtualJoystickDesc desc{};
+        SDL_INIT_INTERFACE(&desc);
+        desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+        desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+        desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+        const SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
+        expect_g("virtual gamepad", id != 0);
+        input::Gamepad gamepad;
+        const auto step = [&gamepad]() {
+            SDL_UpdateJoysticks();
+            std::vector<SDL_Event> events;
+            events.reserve(16);
+            for (SDL_Event e{}; SDL_PollEvent(&e);)
+                if (e.type != SDL_EVENT_GAMEPAD_ADDED || SDL_IsJoystickVirtual(e.gdevice.which))
+                    events.emplace_back(e);
+            return gamepad.update(events, 0.016f);
+        };
+        static_cast<void>(step());
+        expect_g("opened", gamepad.view().connected);
+        SDL_Joystick* joystick = SDL_OpenJoystick(id);
+        SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, -32768);
+        SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 32767);
+        SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_RIGHTY, -32768); // up
+        SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, true);
+        const input::FrameInput in = step();
+        expect_g("RT zooms in", in.zoom > 0.9f);
+        expect_g("stick up is +y", in.stick.y > 0.9f);
+        expect_g("RB nukes", in.fire_nuke);
+        expect_g("only once", !step().fire_nuke);
+        SDL_CloseJoystick(joystick);
+        SDL_DetachVirtualJoystick(id);
+        static_cast<void>(step());
+        expect_g("unplugged", !gamepad.view().connected);
+    }
+    SDL_Quit();
+}
+
+/// @brief Decodes a BC7 mode 6 block's first texel and checks colors survive.
+void test_bc7()
+{
+    std::array<uint8_t, 64> texels{};
+    for (size_t i = 0; i < 16; ++i) {
+        texels[i * 4] = 200;
+        texels[i * 4 + 1] = 100;
+        texels[i * 4 + 2] = 50;
+        texels[i * 4 + 3] = 255;
+    }
+    std::array<uint8_t, 16> block{};
+    render::encode_bc7_block(texels.data(), block.data());
+    expect_g("mode 6", (block[0] & 0x7F) == 0x40);
+    uint64_t low = 0;
+    std::memcpy(&low, block.data(), sizeof(low));
+    const auto channel = [low](const uint32_t c) { return static_cast<double>(((low >> (7 + 14 * c)) & 127) * 2); };
+    expect_near_g("red", channel(0), 200.0, 2.0);
+    expect_near_g("green", channel(1), 100.0, 2.0);
+    expect_near_g("blue", channel(2), 50.0, 2.0);
+}
+
+void test_render_scale()
+{
+    app::RenderScale scale{};
+    for (int32_t i = 0; i < 200; ++i)
+        app::update_render_scale(scale, 0.05);
+    expect_g("slow graphics lower the resolution", scale.level == app::kRenderScales.size() - 1);
+    for (int32_t i = 0; i < 200000 && scale.level > 0; ++i)
+        app::update_render_scale(scale, 0.008);
+    expect_g("fast graphics restore it", scale.level == 0);
+    for (int32_t i = 0; i < 1000; ++i)
+        app::update_render_scale(scale, 1.0 / 60.0);
+    expect_g("60 fps is left alone", scale.level == 0);
+}
+
 int main()
 {
     test_geo();
+    test_gamepad();
+    test_virtual_gamepad();
+    test_bc7();
+    test_render_scale();
     test_astro();
     test_dms();
     test_camera();

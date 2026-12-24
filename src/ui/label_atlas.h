@@ -30,7 +30,7 @@ struct LabelAtlas {
     std::vector<LabelText> texts; ///< same order as the names
 };
 
-/// @brief Lays out names in letter-spaced bold capitals (Avenir Next).
+/// @brief Lays out names in letter-spaced bold capitals (Montserrat).
 /// @param names UTF-8; a newline starts a new, centred line.
 [[nodiscard]] LabelAtlas build_label_atlas(std::span<const std::string> names);
 

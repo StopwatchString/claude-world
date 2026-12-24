@@ -1,1 +1,0 @@
-apple/metal-cpp @ 8cdde68 (metal-cpp for macOS27.0.1, iOS27.0.1), vendored unmodified.

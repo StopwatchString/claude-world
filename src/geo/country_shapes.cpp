@@ -3,9 +3,7 @@
 #include <cstdint>
 #include <cstring>
 #include <format>
-#include <fstream>
 #include <iostream>
-#include <iterator>
 #include <string_view>
 
 namespace geo {
@@ -26,35 +24,27 @@ struct DbfField {
 
 /// @brief The attribute table: raw bytes plus where things are.
 struct DbfTable {
-    std::string bytes;
+    std::span<const uint8_t> bytes;
     size_t header_length;
     size_t record_length;
     size_t record_count;
     std::vector<DbfField> fields;
 };
 
-std::optional<std::string> read_file(const std::string& path)
-{
-    std::ifstream in(path, std::ios::binary);
-    if (!in)
-        return std::nullopt;
-    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-}
-
 /// @brief Reads a little-endian value; the caller checks the bounds.
 template <typename T>
-T read_le(const std::string& bytes, const size_t offset)
+T read_le(const std::span<const uint8_t> bytes, const size_t offset)
 {
     T value{};
-    std::memcpy(&value, bytes.data() + offset, sizeof(T)); // every Mac is little-endian
+    std::memcpy(&value, bytes.data() + offset, sizeof(T)); // so is every supported machine
     return value;
 }
 
-std::optional<DbfTable> parse_dbf(std::string&& bytes)
+std::optional<DbfTable> parse_dbf(const std::span<const uint8_t> bytes)
 {
     if (bytes.size() < kDbfFieldBytes)
         return std::nullopt;
-    DbfTable table{.bytes = std::move(bytes), .header_length = 0, .record_length = 0, .record_count = 0, .fields = {}};
+    DbfTable table{.bytes = bytes, .header_length = 0, .record_length = 0, .record_count = 0, .fields = {}};
     table.record_count = read_le<uint32_t>(table.bytes, 4);
     table.header_length = read_le<uint16_t>(table.bytes, 8);
     table.record_length = read_le<uint16_t>(table.bytes, 10);
@@ -64,14 +54,20 @@ std::optional<DbfTable> parse_dbf(std::string&& bytes)
     size_t offset = 1; // each record starts with a deletion flag
     for (size_t at = kDbfFieldBytes; at + kDbfFieldBytes <= table.header_length && table.bytes[at] != '\r';
          at += kDbfFieldBytes) {
-        const std::string_view raw = std::string_view(table.bytes).substr(at, 11);
-        const size_t length = static_cast<uint8_t>(table.bytes[at + 16]);
+        const std::string_view raw = std::string_view(reinterpret_cast<const char*>(table.bytes.data()) + at, 11);
+        const size_t length = table.bytes[at + 16];
         table.fields.emplace_back(DbfField{std::string(raw.substr(0, raw.find('\0'))), offset, length});
         offset += length;
     }
     if (offset > table.record_length)
         return std::nullopt;
     return table;
+}
+
+/// @brief `length` bytes of the table as text; the caller checks the bounds.
+std::string_view text_at(const DbfTable& table, const size_t offset, const size_t length)
+{
+    return {reinterpret_cast<const char*>(table.bytes.data()) + offset, length};
 }
 
 /// @brief One cell of the table without its padding (empty if there is no
@@ -81,8 +77,8 @@ std::string cell(const DbfTable& table, const size_t record, const std::string_v
     for (const DbfField& field : table.fields) {
         if (field.name != column)
             continue;
-        std::string text = table.bytes.substr(
-            table.header_length + record * table.record_length + field.offset, field.length);
+        std::string text(
+            text_at(table, table.header_length + record * table.record_length + field.offset, field.length));
         const std::string_view padding(" \0", 2);
         text.erase(text.find_last_not_of(padding) + 1);
         text.erase(0, text.find_first_not_of(padding));
@@ -100,7 +96,7 @@ std::string pick_name(const DbfTable& table, const size_t record)
 }
 
 /// @brief Reads the rings of the polygon record body at [begin, begin + size).
-std::optional<std::vector<std::vector<LatLon>>> parse_polygon(const std::string& shp, const size_t begin,
+std::optional<std::vector<std::vector<LatLon>>> parse_polygon(const std::span<const uint8_t> shp, const size_t begin,
                                                               const size_t size)
 {
     if (size < kPolygonHeaderBytes || read_le<uint32_t>(shp, begin) != kShpPolygon)
@@ -129,17 +125,12 @@ std::optional<std::vector<std::vector<LatLon>>> parse_polygon(const std::string&
 
 } // namespace
 
-std::optional<std::vector<CountryShape>> load_country_shapes(const std::string& base_path)
+std::optional<std::vector<CountryShape>> parse_country_shapes(const std::span<const uint8_t> shp,
+                                                              const std::span<const uint8_t> dbf)
 {
-    const std::optional<std::string> shp = read_file(base_path + ".shp");
-    std::optional<std::string> dbf = read_file(base_path + ".dbf");
-    if (!shp || !dbf) {
-        std::cerr << std::format("countries: cannot read {}.shp/.dbf (run scripts/fetch-assets.sh)\n", base_path);
-        return std::nullopt;
-    }
-    const std::optional<DbfTable> table = parse_dbf(std::move(*dbf));
+    const std::optional<DbfTable> table = parse_dbf(dbf);
     if (!table) {
-        std::cerr << std::format("countries: malformed {}.dbf\n", base_path);
+        std::cerr << "countries: malformed attribute table (.dbf)\n";
         return std::nullopt;
     }
     std::vector<CountryShape> countries;
@@ -147,13 +138,13 @@ std::optional<std::vector<CountryShape>> load_country_shapes(const std::string& 
     size_t at = kShpHeaderBytes;
     for (size_t record = 0; record < table->record_count; ++record) {
         // Record header: number and length in 16-bit words, both big-endian.
-        const bool have_header = at + 8 <= shp->size();
-        const size_t length = have_header ? size_t{__builtin_bswap32(read_le<uint32_t>(*shp, at + 4))} * 2 : 0;
+        const bool have_header = at + 8 <= shp.size();
+        const size_t length = have_header ? size_t{__builtin_bswap32(read_le<uint32_t>(shp, at + 4))} * 2 : 0;
         std::optional<std::vector<std::vector<LatLon>>> rings;
-        if (have_header && at + 8 + length <= shp->size())
-            rings = parse_polygon(*shp, at + 8, length);
+        if (have_header && at + 8 + length <= shp.size())
+            rings = parse_polygon(shp, at + 8, length);
         if (!rings) {
-            std::cerr << std::format("countries: malformed {}.shp (record {})\n", base_path, record);
+            std::cerr << std::format("countries: malformed outlines (.shp, record {})\n", record);
             return std::nullopt;
         }
         at += 8 + length;

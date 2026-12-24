@@ -1,6 +1,7 @@
 #include "app/countries.h"
 
 #include "app/surface_camera.h"
+#include "assets/assets.h"
 #include "geo/country_shapes.h"
 
 #include <algorithm>
@@ -251,9 +252,13 @@ std::string wrap_name(const std::string& name)
 
 } // namespace
 
-std::optional<Countries> load_countries(const std::string& base_path, const geo::ElevationMap* elevation)
+std::optional<Countries> load_countries(const geo::ElevationMap* elevation)
 {
-    const std::optional<std::vector<geo::CountryShape>> shapes = geo::load_country_shapes(base_path);
+    const std::optional<assets::Blob> shp = assets::load("ne_10m_admin_0_countries.shp");
+    const std::optional<assets::Blob> dbf = assets::load("ne_10m_admin_0_countries.dbf");
+    if (!shp || !dbf)
+        return std::nullopt;
+    const std::optional<std::vector<geo::CountryShape>> shapes = geo::parse_country_shapes(shp->bytes(), dbf->bytes());
     if (!shapes)
         return std::nullopt;
     const size_t count = shapes->size();

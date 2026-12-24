@@ -5,7 +5,7 @@
 
 #include <cstdint>
 #include <optional>
-#include <string>
+#include <span>
 #include <vector>
 
 namespace astro {
@@ -28,10 +28,10 @@ constexpr int32_t kEarth = 399;
 /// "SPK Required Reading" documents.
 class SpkFile final {
 public:
-    /// @brief Loads and indexes an SPK file.
-    /// @return nullopt (with a message on stderr) if the file is missing or
-    ///         not a little-endian DAF/SPK file.
-    [[nodiscard]] static std::optional<SpkFile> open(const std::string& path);
+    /// @brief Copies and indexes an SPK file's contents.
+    /// @return nullopt (with a message on stderr) if it is not a
+    ///         little-endian DAF/SPK file.
+    [[nodiscard]] static std::optional<SpkFile> parse(std::span<const uint8_t> bytes);
 
     ~SpkFile();
 

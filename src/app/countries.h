@@ -49,10 +49,8 @@ struct Countries {
 
 /// @brief Loads outlines and names, and gives every country its own color,
 ///        chosen to stand out from its neighbours'.
-/// @param base_path See geo::load_country_shapes().
 /// @param elevation Ground heights, or nullptr for a sea-level Earth.
-[[nodiscard]] std::optional<Countries> load_countries(const std::string& base_path,
-                                                      const geo::ElevationMap* elevation);
+[[nodiscard]] std::optional<Countries> load_countries(const geo::ElevationMap* elevation);
 
 } // namespace app
 

@@ -1,6 +1,8 @@
 # claude-world — working notes
 
-Pure C++23 Metal renderer on macOS, driven by the 2026 Steam Controller.
+C++23 Earth renderer for Windows, Linux and macOS on SDL3 (window, gamepads,
+SDL_GPU: Direct3D 12 / Vulkan / Metal), driven by an Xbox-style controller,
+keyboard and mouse, or the 2026 Steam Controller.
 Goal: a real-time Earth view (atmosphere, star skybox, Sun and Moon placed
 correctly for the current UTC). Current state: a single full-screen ray-traced
 pass: NASA Blue Marble Earth (month of the current UTC date) with Black Marble
@@ -20,8 +22,18 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
   months (`earth_day_MM_hires.jpg`, ≈340 MB total, 2 km/pixel), which the app
   prefers when present. The app runs from the repo root (relative asset paths;
   a worktree can symlink `assets` to the main checkout's).
-- `make` → `build/claude-world`; `make run`; `make test` (geo, dms, camera,
-  astro, and DE440s vs JPL Horizons reference values; skipped without assets).
+- CMake, wrapped by the Makefile: `make` → `build/claude-world`; `make run`;
+  `make test` (geo, dms, camera, astro, input, BC7, and DE440s vs JPL Horizons
+  reference values; data tests are skipped without assets). SDL and zstd
+  sources come from `scripts/fetch-deps.sh` (pinned, checksummed). Clang only:
+  `src/compat/simd/simd.h` stands in for Apple's `<simd/simd.h>` elsewhere and
+  uses the same vector extension. Add functions there when using new ones.
+- `scripts/bundle.sh windows|linux|macos|all` → `dist/`: one executable with
+  all data inside. `tools/pack_assets.cpp` packs `assets/` (format:
+  `src/assets/pack_format.h`), `src/assets/embed.S.in` links it in with
+  `.incbin`, `assets::load()` reads from the pack or from `./assets`. Windows is
+  cross-compiled with llvm-mingw (static), Linux in Docker
+  (`packaging/linux.Dockerfile`, Debian 12 glibc).
 - `build/claude-world [--capture out.png] [--bench] [--utc
   2026-12-21T17:00:00Z] [--view lat lon range_km heading_deg tilt_deg]
   [--grid off|degrees|dms] [--borders] [--no-help] [--no-panel] [--no-labels] [--no-markers]
@@ -29,18 +41,24 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
   [--blast-age s]`. `--fire` sets one off at the crosshair (`--aim`, NDC)
   and captures `--blast-age` seconds later. `--capture` renders one 2560x1600
   frame offscreen to a PNG; use it to check visual changes. `--bench` prints
-  the average GPU time per frame for that view. `screencapture -x` of the live
+  the average time per frame for that view. `--controls keyboard|gamepad|steam`
+  picks the help card shown, `--shifted` shows it with LB held, `--render-scale`
+  fixes the scene resolution. `SDL_GPU_DRIVER=vulkan|direct3d12|metal` picks the
+  API; `CLAUDE_WORLD_GPU_DEBUG=1` turns on its validation.
+  `screencapture -x` of the live
   window also works (Ghostty has Screen Recording permission).
-- Shaders are MSL source compiled at runtime (`src/render/shaders.cpp`), since
-  full Xcode (offline `metal` compiler, GPU debugger) is not installed yet.
+- Shaders are HLSL in `shaders/`, compiled ahead of time to DXIL, SPIR-V and MSL
+  into `src/render/shader_data.cpp` (committed) by `make shaders`. That needs DXC
+  and spirv-cross: `scripts/build-shader-tools.sh` builds them. Bindings follow
+  SDL_GPU's rules (textures, then storage buffers in space2; uniforms in space3;
+  vertex: space0 / space1); keep C++ and HLSL struct layouts in step.
 - Steam Controller library: vendored in `third_party/steamcontroller-api` (see
-  `VENDORED.txt`), built via its own Makefile. Change it in its own repo, then
-  re-copy; `SC_DIR=<path>` builds against another checkout.
+  `VENDORED.txt`). Change it in its own repo, then re-copy. macOS and Linux only;
+  elsewhere SDL handles the controller as a gamepad.
   Reading the controller needs the Input Monitoring permission for the
   launching app (e.g. Ghostty).
-- metal-cpp is vendored unmodified in `third_party/metal-cpp` (see
-  `VENDORED.txt`). Windowing is a small Objective-C-runtime shim
-  (`src/app/window.cpp`), not metal-cpp-extensions.
+- Vendored unmodified in `third_party`: Dear ImGui, stb, fonts. Update
+  `third_party/NOTICES.txt` when that changes (`--licenses` prints it).
 
 ## Conventions (keep these stable: the Earth work depends on them)
 
@@ -62,16 +80,16 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
   aberration, light time, polar motion ignored (< ~0.015 deg total).
   Verified against JPL Horizons in `tests/tests.cpp`.
 - Terrain: `geo::ElevationMap` (ETOPO1, 1 arc-minute, below-sea-level
-  clamped to 0) on the CPU for collision, and an R16Snorm texture array
+  clamped to 0) on the CPU for collision, and an R16Snorm (or R32Float) texture array
   (+ a 1-degree grid of max height and max slope) on the GPU. The shader ray
   marches the height field with slope-bounded steps, bisects the crossing,
   filters heights exactly (not by hardware) when a sample spans 2+ pixels,
   and lights slopes from the height gradient. `app::Terrain` carries the
-  map, the exaggeration (View button: 1x/2x/5x/10x/off) and the craters.
+  map, the exaggeration (1x/2x/5x/10x/off) and the craters.
 - Country borders: `geo::build_border_map` merges the Natural Earth outlines
   into unique segments that know the country on each side, at 5 levels of
   detail (chains between junctions are simplified once, so neighbours stay
-  joined), listed per lat/long grid cell. The scene shader finds the nearest
+  joined), listed by index per lat/long grid cell. The scene shader finds the nearest
   segment to each ground pixel, in screen pixels on the ground's plane, and
   uses the color of the side it is on: no line geometry, so nothing overlaps
   or clips into terrain. Positions are fixed-point offsets from the point
@@ -114,28 +132,40 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
   `FrameParams::aim_ndc`) to aim explosions.
 - Atmosphere: Hillaire 2020 parameters (Rayleigh, Mie, ozone; 100 km thick).
   Transmittance and multiple-scattering LUTs are built once at startup by
-  compute kernels; each pixel ray-marches 32 steps for sky and aerial
+  fragment passes; each pixel ray-marches 32 steps for sky and aerial
   perspective. ACES tonemap; `kExposure` in `main.cpp`.
 - Day/night textures are 2D texture arrays: images wider than 16384 are cut
   into west-to-east slices that overlap by 256+ columns, wrapping at 180°
-  (`texture_loader.cpp`), so there is no seam at 0° or 180°.
-- Overlay panel: CoreText-rendered RGBA image (`src/ui/text_panel.cpp`),
-  rebuilt 10×/s, drawn as a premultiplied quad in the top-left.
+  (`src/render/world_map.cpp`), so there is no seam at 0° or 180°. Decoding, mip
+  levels and BC7 compression run on worker threads; `app::DayMaps` shows a
+  month's small map first, then streams the 21600x10800 one in.
+- User interface (`src/ui/overlay.cpp`): Dear ImGui status panel, hint line and
+  the help card (`src/ui/help_card.cpp`), which draws the device in use with live
+  highlights. When a control changes, change it in `src/input/*`, the help card,
+  the hint line and README.
+- Input: each device in `src/input/` turns into an `input::FrameInput`;
+  `input::Input` merges them and remembers the one used last.
+- Slow graphics: `app::RenderScale` lowers the ray-traced scene's resolution
+  while things move. Annotations and the interface are always full resolution.
 - Annotations (`src/app/annotations.cpp`), rebuilt every frame on the CPU:
   grid labels on the lines crossing the focus (step = finest grid level with
   ≥ 56 pt between labels), Sun/Moon highlight rings (dashed when behind the
   Earth) or edge arrows when off screen, with elevation above the camera's
-  horizontal, and "overhead" points on the ground. Text uses a Menlo glyph
+  horizontal, and "overhead" points on the ground. Text uses a DejaVu Sans Mono glyph
   atlas (`src/ui/glyph_atlas.cpp`); markers are SDF quads. Labels never
   overlap each other, the panel or the reticle.
 - Power: the main loop draws at the display's rate only while the picture
   changes (`ViewState` in `main.cpp`, blasts, the horse up close, fish in view) and 0.5 s
   after; a still picture is redrawn 4x/s, a hidden window never. Anything new
   that alters the picture must be added to `ViewState`, or it will lag.
-- sRGB drawable (shader outputs are linear).
+- The scene and annotations blend in linear light in an sRGB offscreen target;
+  `copy.frag` encodes it for the window, and Dear ImGui draws on top.
 - Code style: the user's C++ style guide (`cpp-style-guide` skill).
 
-## Controls
+## Controls (Steam Controller)
+
+The other two schemes are in README.md; on a gamepad, holding LB selects a
+second set of actions.
 
 - Right stick: pan the focus, speed scaled by range. "Grab" semantics.
 - Right trackpad: detents. Each `2 / ticks_across_pad` of finger travel moves
@@ -155,7 +185,7 @@ orbits a focus point on the surface, and an on-screen status/controls panel.
   B: back to live time. Crossing a month swaps in that month's Blue Marble.
 - D-pad right: country borders and names.
 - D-pad up/down: trackpad ticks across the pad (sensitivity), x1.25 per press.
-- A: reset the camera. Esc / Cmd-Q / close: quit.
+- A: reset the camera. Esc / closing the window: quit.
 - R4: demolition charge, R5: tactical nuke, both at the crosshair (rumble).
 - Hold L4: aim. The right stick moves the crosshair, a finger on the right
   pad points it directly; the camera stays put. L5: fly the focus to the

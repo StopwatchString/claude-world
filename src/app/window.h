@@ -1,13 +1,12 @@
 #ifndef CLAUDE_WORLD_APP_WINDOW_H
 #define CLAUDE_WORLD_APP_WINDOW_H
 
+#include <SDL3/SDL.h>
+
 #include <cstdint>
 #include <optional>
-#include <string_view>
-
-namespace CA {
-class MetalLayer;
-}
+#include <string>
+#include <vector>
 
 namespace app {
 
@@ -17,17 +16,37 @@ struct PixelSize {
     uint32_t height;
 };
 
-/// @brief A single AppKit window whose content view is backed by a
-///        CAMetalLayer. Written against the Objective-C runtime directly, so
-///        the project stays pure C++. Events are pumped manually by
-///        poll_events(); there is no AppKit run loop.
+/// @brief Keeps SDL initialized while it exists. Create it before, and
+///        destroy it after, everything else that uses SDL.
+class SdlSession final {
+public:
+    /// @param windowed False for offscreen rendering, which also works
+    ///        without a display.
+    /// @return nullopt (with a message on stderr) if SDL cannot start.
+    [[nodiscard]] static std::optional<SdlSession> create(bool windowed);
+
+    SdlSession() = delete;
+    ~SdlSession();
+
+    SdlSession(const SdlSession& other) = delete;
+    SdlSession& operator=(const SdlSession& other) = delete;
+
+    SdlSession(SdlSession&& other) noexcept;
+    SdlSession& operator=(SdlSession&& other) = delete;
+
+private:
+    explicit SdlSession(bool active);
+
+    bool m_active;
+};
+
+/// @brief The application window. Events are pumped by poll_events().
 class Window final {
 public:
-    /// @brief Creates the application (first call only) and a window.
-    /// @param layer The layer to install as the content view's backing layer.
-    ///        Must outlive the window.
-    [[nodiscard]] static std::optional<Window> create(std::string_view title, uint32_t width,
-                                                      uint32_t height, CA::MetalLayer* layer);
+    /// @param width Size in points: larger in pixels on a high-density or
+    ///        scaled display.
+    /// @return nullopt (with a message on stderr) if there is no display.
+    [[nodiscard]] static std::optional<Window> create(const std::string& title, uint32_t width, uint32_t height);
 
     Window() = delete;
     ~Window();
@@ -38,29 +57,33 @@ public:
     Window(Window&& other) noexcept;
     Window& operator=(Window&& other) noexcept;
 
-    /// @brief Dispatches all pending AppKit events without blocking.
-    void poll_events();
+    /// @brief Collects all pending events without blocking.
+    /// @return The events, valid until the next call.
+    [[nodiscard]] const std::vector<SDL_Event>& poll_events();
 
-    /// @brief True once the window was closed or Escape was pressed.
+    /// @brief True once the user closed the window or quit.
     [[nodiscard]] bool should_close() const;
 
-    /// @brief Current content size in pixels (points x backing scale).
     [[nodiscard]] PixelSize pixel_size() const;
 
-    /// @brief Pixels per point (2 on Retina displays).
-    [[nodiscard]] float backing_scale() const;
+    /// @brief Pixels per point: 2 on Retina displays, 1.5 on a display
+    ///        scaled to 150%, ...
+    [[nodiscard]] float ui_scale() const;
 
     /// @brief False while the window is minimized or completely covered.
     [[nodiscard]] bool is_visible() const;
 
-    /// @brief Sets the window title.
-    void set_title(std::string_view title);
+    [[nodiscard]] bool is_fullscreen() const;
+    void toggle_fullscreen();
+
+    [[nodiscard]] SDL_Window* handle() const;
 
 private:
-    explicit Window(void* ns_window);
+    explicit Window(SDL_Window* window);
 
-    void* m_ns_window = nullptr; ///< NSWindow*, retained
-    bool m_escape_pressed = false;
+    SDL_Window* m_window = nullptr;
+    std::vector<SDL_Event> m_events;
+    bool m_close = false;
 };
 
 } // namespace app

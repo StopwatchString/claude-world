@@ -3,7 +3,9 @@
 
 #include "geo/geo.h"
 
+#include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -17,9 +19,11 @@ struct CountryShape {
 };
 
 /// @brief Reads Natural Earth "admin_0_countries" (ESRI shapefile).
-/// @param base_path Path without extension; reads base_path.shp and .dbf.
-/// @return nullopt (with a message on stderr) if a file is missing or malformed.
-[[nodiscard]] std::optional<std::vector<CountryShape>> load_country_shapes(const std::string& base_path);
+/// @param shp Contents of the .shp file.
+/// @param dbf Contents of the .dbf file.
+/// @return nullopt (with a message on stderr) if either is malformed.
+[[nodiscard]] std::optional<std::vector<CountryShape>> parse_country_shapes(std::span<const uint8_t> shp,
+                                                                            std::span<const uint8_t> dbf);
 
 } // namespace geo
 

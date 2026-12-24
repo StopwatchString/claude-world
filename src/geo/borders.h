@@ -36,8 +36,9 @@ struct BorderLevel {
 /// @brief All borders, ready for "nearest border to this point" lookups.
 struct BorderMap {
     std::vector<BorderLevel> levels;     ///< finest first
-    std::vector<uint32_t> cell_starts;   ///< cell c lists segments [cell_starts[c], cell_starts[c + 1])
-    std::vector<BorderSegment> segments; ///< grouped by cell (repeated where cells' margins overlap)
+    std::vector<uint32_t> cell_starts;   ///< cell c lists cell_segments [cell_starts[c], cell_starts[c + 1])
+    std::vector<uint32_t> cell_segments; ///< indices into segments, grouped by cell
+    std::vector<BorderSegment> segments; ///< of all levels
     std::vector<std::pair<uint32_t, uint32_t>> neighbours; ///< country index pairs sharing a border, first < second
 };
 

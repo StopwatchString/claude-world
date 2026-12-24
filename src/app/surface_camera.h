@@ -6,6 +6,8 @@
 
 #include <simd/simd.h>
 
+#include <optional>
+
 namespace app {
 
 constexpr double kMinRangeKm = 0.02;            ///< 20 m from the focus point
@@ -49,7 +51,12 @@ struct CameraPose {
 
 /// @brief Moves the focus by a screen-relative ground distance (km): +x is
 ///        screen right, +y screen up. Call constrain() afterwards.
-[[nodiscard]] SurfaceCamera pan_km(const SurfaceCamera& camera, double right_km, double up_km);
+///        Near the poles the heading changes so that the view glides
+///        straight across instead of spinning around the pole.
+/// @param max_turn_deg Set to keep the heading (north lock): the focus then
+///        circles the pole, turning the view by at most this much.
+[[nodiscard]] SurfaceCamera pan_km(const SurfaceCamera& camera, double right_km, double up_km,
+                                   std::optional<double> max_turn_deg = std::nullopt);
 
 /// @brief Moves the focus by whole grid steps along screen axes. With
 ///        heading 0, x steps change longitude and y steps change latitude

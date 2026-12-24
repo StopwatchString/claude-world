@@ -25,8 +25,8 @@ struct GlyphAtlas {
     float scale;                      ///< pixels per point it was built for
 };
 
-/// @brief Renders the atlas with CoreText (Menlo-Bold).
-/// @param scale Pixels per point (the window's backing scale).
+/// @brief Renders the atlas (DejaVu Sans Mono Bold).
+/// @param scale Pixels per point (the display's scale).
 [[nodiscard]] GlyphAtlas build_glyph_atlas(float scale);
 
 /// @brief Lays out one line of UTF-8 text as glyph quads. Unknown characters

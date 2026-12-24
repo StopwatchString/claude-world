@@ -350,35 +350,38 @@ BorderMap build_border_map(const std::span<const CountryShape> countries)
 
     map.levels.reserve(kLevels.size());
     map.cell_starts.reserve(2'000'000);
-    map.segments.reserve(2 * edges.size());
+    map.segments.reserve(4 * edges.size());
+    map.cell_segments.reserve(16 * edges.size());
     map.cell_starts.emplace_back(0);
     double tolerance = 0.0; // the finest level is the data itself
     for (const LevelSpec& spec : kLevels) {
         const uint32_t columns = static_cast<uint32_t>(std::lround(360.0 / spec.cell_deg));
         const uint32_t rows = static_cast<uint32_t>(std::lround(180.0 / spec.cell_deg));
         const uint32_t first_cell = static_cast<uint32_t>(map.cell_starts.size() - 1);
-        std::vector<BorderSegment> pieces;
-        pieces.reserve(edges.size());
+        const size_t first_segment = map.segments.size();
         for (const Chain& chain : chains) {
             const std::vector<Vertex> points = simplify(chain, tolerance);
             for (size_t i = 0; i + 1 < points.size(); ++i)
-                pieces.emplace_back(BorderSegment{points[i].lon, points[i].lat, points[i + 1].lon, points[i + 1].lat,
-                                                  chain.right | (chain.left << 16)});
+                map.segments.emplace_back(BorderSegment{points[i].lon, points[i].lat, points[i + 1].lon,
+                                                        points[i + 1].lat, chain.right | (chain.left << 16)});
         }
         // Counting sort into cells.
+        const std::span<const BorderSegment> pieces = std::span(map.segments).subspan(first_segment);
         std::vector<uint32_t> next(static_cast<size_t>(columns) * rows, 0);
         for (const BorderSegment& s : pieces)
             for_each_cell(spec, columns, rows, s, [&](const uint32_t cell) { ++next[cell]; });
-        uint32_t total = static_cast<uint32_t>(map.segments.size());
+        uint32_t total = static_cast<uint32_t>(map.cell_segments.size());
         for (uint32_t& n : next) {
             const uint32_t count = n;
             n = total;
             total += count;
             map.cell_starts.emplace_back(total);
         }
-        map.segments.resize(total);
-        for (const BorderSegment& s : pieces)
-            for_each_cell(spec, columns, rows, s, [&](const uint32_t cell) { map.segments[next[cell]++] = s; });
+        map.cell_segments.resize(total);
+        for (size_t i = 0; i < pieces.size(); ++i)
+            for_each_cell(spec, columns, rows, pieces[i], [&](const uint32_t cell) {
+                map.cell_segments[next[cell]++] = static_cast<uint32_t>(first_segment + i);
+            });
         map.levels.emplace_back(BorderLevel{static_cast<float>(spec.margin_deg), static_cast<float>(spec.cell_deg),
                                             columns, rows, first_cell});
         tolerance = spec.margin_deg / kToleranceDivisor;

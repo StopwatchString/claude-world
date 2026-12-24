@@ -1,199 +1,138 @@
 #include "app/window.h"
 
-#include <CoreGraphics/CGGeometry.h>
-#include <objc/message.h>
-#include <objc/runtime.h>
-
-#include <cassert>
-#include <string>
-
-extern "C" void* const NSDefaultRunLoopMode; // NSString* from Foundation
+#include <algorithm>
+#include <format>
+#include <iostream>
+#include <utility>
 
 namespace app {
 
-namespace {
+SdlSession::SdlSession(const bool active) : m_active(active) {}
 
-// AppKit constants (stable ABI values).
-constexpr long kActivationPolicyRegular = 0;
-constexpr unsigned long kStyleTitled = 1ul << 0;
-constexpr unsigned long kStyleClosable = 1ul << 1;
-constexpr unsigned long kStyleMiniaturizable = 1ul << 2;
-constexpr unsigned long kStyleResizable = 1ul << 3;
-constexpr unsigned long kBackingStoreBuffered = 2;
-constexpr unsigned long kEventMaskAny = ~0ul;
-constexpr unsigned long kEventTypeKeyDown = 10;
-constexpr unsigned long kEventTypeKeyUp = 11;
-constexpr unsigned long kModifierCommand = 1ul << 20;
-constexpr uint16_t kKeyCodeEscape = 53;
-constexpr unsigned long kOcclusionStateVisible = 1ul << 1;
+SdlSession::SdlSession(SdlSession&& other) noexcept : m_active(std::exchange(other.m_active, false)) {}
 
-/// @brief Sends an Objective-C message with a typed signature.
-template <typename R, typename... Args>
-R send(void* receiver, const char* selector, Args... args)
+SdlSession::~SdlSession()
 {
-    using Fn = R (*)(void*, SEL, Args...);
-    return reinterpret_cast<Fn>(objc_msgSend)(receiver, sel_registerName(selector), args...);
+    if (m_active)
+        SDL_Quit();
 }
 
-/// @brief Returns an Objective-C class object by name.
-void* cls(const char* name)
+std::optional<SdlSession> SdlSession::create(const bool windowed)
 {
-    void* c = reinterpret_cast<void*>(objc_getClass(name));
-    assert(c != nullptr);
-    return c;
-}
-
-/// @brief Returns an autoreleased NSString copy of `text`.
-void* ns_string(const std::string_view text)
-{
-    const std::string copy(text);
-    return send<void*>(cls("NSString"), "stringWithUTF8String:", copy.c_str());
-}
-
-/// @brief Creates the shared NSApplication with a minimal menu (Quit, Cmd-Q)
-///        the first time it is called. Touches the process-wide NSApp.
-void ensure_application_g()
-{
-    static bool initialized = false;
-    if (initialized)
-        return;
-    initialized = true;
-
-    void* ns_app = send<void*>(cls("NSApplication"), "sharedApplication");
-    send<bool>(ns_app, "setActivationPolicy:", kActivationPolicyRegular);
-
-    void* menubar = send<void*>(send<void*>(cls("NSMenu"), "alloc"), "init");
-    void* app_item = send<void*>(send<void*>(cls("NSMenuItem"), "alloc"), "init");
-    send<void>(menubar, "addItem:", app_item);
-    void* app_menu = send<void*>(send<void*>(cls("NSMenu"), "alloc"), "init");
-    void* quit = send<void*>(send<void*>(cls("NSMenuItem"), "alloc"),
-                             "initWithTitle:action:keyEquivalent:", ns_string("Quit"),
-                             sel_registerName("terminate:"), ns_string("q"));
-    send<void>(app_menu, "addItem:", quit);
-    send<void>(app_item, "setSubmenu:", app_menu);
-    send<void>(ns_app, "setMainMenu:", menubar);
-
-    send<void>(ns_app, "finishLaunching");
-}
-
-} // namespace
-
-std::optional<Window> Window::create(const std::string_view title, const uint32_t width,
-                                     const uint32_t height, CA::MetalLayer* layer)
-{
-    if (layer == nullptr)
-        return std::nullopt;
-    ensure_application_g();
-
-    const CGRect frame = CGRectMake(0.0, 0.0, width, height);
-    void* ns_window = send<void*>(
-        send<void*>(cls("NSWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:", frame,
-        kStyleTitled | kStyleClosable | kStyleMiniaturizable | kStyleResizable, kBackingStoreBuffered,
-        false);
-    if (ns_window == nullptr)
-        return std::nullopt;
-
-    send<void>(ns_window, "setReleasedWhenClosed:", false);
-    send<void>(ns_window, "setTitle:", ns_string(title));
-    send<void>(ns_window, "center");
-
-    void* view = send<void*>(ns_window, "contentView");
-    send<void>(view, "setWantsLayer:", true);
-    send<void>(view, "setLayer:", static_cast<void*>(layer));
-
-    send<void>(ns_window, "makeKeyAndOrderFront:", static_cast<void*>(nullptr));
-    void* ns_app = send<void*>(cls("NSApplication"), "sharedApplication");
-    send<void>(ns_app, "activateIgnoringOtherApps:", true);
-
-    return Window(ns_window);
-}
-
-Window::Window(void* ns_window) : m_ns_window(ns_window) {}
-
-Window::~Window()
-{
-    if (m_ns_window != nullptr) {
-        send<void>(m_ns_window, "close");
-        send<void>(m_ns_window, "release");
+    SDL_SetAppMetadata("Claude World", "1.0", "io.github.stopwatchstring.claude-world");
+    SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
+#ifdef CW_STEAM_CONTROLLER
+    // Read directly by input::SteamController; SDL must not fight over it.
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, "0");
+#endif
+    if (windowed ? SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD) : SDL_Init(SDL_INIT_VIDEO))
+        return SdlSession(true);
+    if (!windowed) { // no display: draw without one
+        SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
+        if (SDL_Init(SDL_INIT_VIDEO))
+            return SdlSession(true);
     }
+    std::cerr << std::format("cannot start SDL: {}\n", SDL_GetError());
+    return std::nullopt;
+}
+
+Window::Window(SDL_Window* window) : m_window(window)
+{
+    m_events.reserve(64);
 }
 
 Window::Window(Window&& other) noexcept
-    : m_ns_window(other.m_ns_window), m_escape_pressed(other.m_escape_pressed)
+    : m_window(std::exchange(other.m_window, nullptr)), m_events(std::move(other.m_events)), m_close(other.m_close)
 {
-    other.m_ns_window = nullptr;
 }
 
 Window& Window::operator=(Window&& other) noexcept
 {
     if (this != &other) {
-        if (m_ns_window != nullptr)
-            send<void>(m_ns_window, "release");
-        m_ns_window = other.m_ns_window;
-        m_escape_pressed = other.m_escape_pressed;
-        other.m_ns_window = nullptr;
+        std::swap(m_window, other.m_window);
+        m_events = std::move(other.m_events);
+        m_close = other.m_close;
     }
     return *this;
 }
 
-void Window::poll_events()
+Window::~Window()
 {
-    void* ns_app = send<void*>(cls("NSApplication"), "sharedApplication");
-    void* distant_past = send<void*>(cls("NSDate"), "distantPast");
-    for (;;) {
-        void* event = send<void*>(ns_app, "nextEventMatchingMask:untilDate:inMode:dequeue:",
-                                  kEventMaskAny, distant_past, NSDefaultRunLoopMode, true);
-        if (event == nullptr)
-            break;
-        const unsigned long type = send<unsigned long>(event, "type");
-        const unsigned long modifiers = send<unsigned long>(event, "modifierFlags");
-        const bool is_key = type == kEventTypeKeyDown || type == kEventTypeKeyUp;
-        if (type == kEventTypeKeyDown && send<uint16_t>(event, "keyCode") == kKeyCodeEscape)
-            m_escape_pressed = true;
-        // Plain key presses have no responder here; dropping them avoids the
-        // system "unhandled key" beep. Command shortcuts still reach the menu.
-        if (is_key && (modifiers & kModifierCommand) == 0)
-            continue;
-        send<void>(ns_app, "sendEvent:", event);
+    if (m_window != nullptr)
+        SDL_DestroyWindow(m_window);
+}
+
+std::optional<Window> Window::create(const std::string& title, const uint32_t width, const uint32_t height)
+{
+    // Window sizes are in points on macOS and Wayland but in pixels elsewhere.
+    const SDL_DisplayID display = SDL_GetPrimaryDisplay();
+    const float scale = std::max(SDL_GetDisplayContentScale(display), 1.0f);
+    int w = static_cast<int>(static_cast<float>(width) * scale);
+    int h = static_cast<int>(static_cast<float>(height) * scale);
+    SDL_Rect usable{};
+    if (SDL_GetDisplayUsableBounds(display, &usable)) {
+        w = std::min(w, usable.w * 9 / 10);
+        h = std::min(h, usable.h * 9 / 10);
     }
-    send<void>(ns_app, "updateWindows");
+    SDL_Window* window =
+        SDL_CreateWindow(title.c_str(), w, h, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    if (window == nullptr) {
+        std::cerr << std::format("cannot open a window: {}\n", SDL_GetError());
+        return std::nullopt;
+    }
+    SDL_SetWindowMinimumSize(window, 640, 400);
+    return Window(window);
+}
+
+const std::vector<SDL_Event>& Window::poll_events()
+{
+    m_events.clear();
+    SDL_Event event{};
+    while (SDL_PollEvent(&event)) {
+        if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
+            m_close = true;
+        m_events.emplace_back(event);
+    }
+    return m_events;
 }
 
 bool Window::should_close() const
 {
-    if (m_ns_window == nullptr)
-        return true;
-    return m_escape_pressed || !send<bool>(m_ns_window, "isVisible");
+    return m_close;
 }
 
 PixelSize Window::pixel_size() const
 {
-    assert(m_ns_window != nullptr);
-    void* view = send<void*>(m_ns_window, "contentView");
-    const CGRect bounds = send<CGRect>(view, "bounds");
-    const double scale = send<double>(m_ns_window, "backingScaleFactor");
-    return PixelSize{
-        .width = static_cast<uint32_t>(bounds.size.width * scale),
-        .height = static_cast<uint32_t>(bounds.size.height * scale),
-    };
+    int width = 0;
+    int height = 0;
+    SDL_GetWindowSizeInPixels(m_window, &width, &height);
+    return PixelSize{.width = static_cast<uint32_t>(std::max(width, 0)), .height = static_cast<uint32_t>(std::max(height, 0))};
 }
 
-float Window::backing_scale() const
+float Window::ui_scale() const
 {
-    assert(m_ns_window != nullptr);
-    return static_cast<float>(send<double>(m_ns_window, "backingScaleFactor"));
+    const float scale = SDL_GetWindowDisplayScale(m_window);
+    return scale > 0.0f ? scale : 1.0f;
 }
 
 bool Window::is_visible() const
 {
-    assert(m_ns_window != nullptr);
-    return (send<unsigned long>(m_ns_window, "occlusionState") & kOcclusionStateVisible) != 0;
+    return (SDL_GetWindowFlags(m_window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_OCCLUDED | SDL_WINDOW_HIDDEN)) == 0;
 }
 
-void Window::set_title(const std::string_view title)
+bool Window::is_fullscreen() const
 {
-    assert(m_ns_window != nullptr);
-    send<void>(m_ns_window, "setTitle:", ns_string(title));
+    return (SDL_GetWindowFlags(m_window) & SDL_WINDOW_FULLSCREEN) != 0;
+}
+
+void Window::toggle_fullscreen()
+{
+    SDL_SetWindowFullscreen(m_window, !is_fullscreen());
+}
+
+SDL_Window* Window::handle() const
+{
+    return m_window;
 }
 
 } // namespace app

@@ -5,7 +5,6 @@
 
 #include <cstdint>
 #include <optional>
-#include <string>
 #include <vector>
 
 namespace geo {
@@ -24,16 +23,10 @@ struct CellBounds {
 ///        sea surface.
 class ElevationMap final {
 public:
-    /// @brief Loads NOAA ETOPO1 (grid-registered, 21601 x 10801 little-endian
-    ///        int16, e.g. etopo1_ice_g_i2.bin).
-    /// @return nullopt (with a message on stderr) if the file is missing or
-    ///         has the wrong size.
-    [[nodiscard]] static std::optional<ElevationMap> load_etopo1(const std::string& path);
-
     /// @brief Builds a map from samples laid out as described above.
     /// @return nullopt if the sizes do not match or are too small.
     [[nodiscard]] static std::optional<ElevationMap> from_samples(uint32_t width, uint32_t height,
-                                                                  const std::vector<int16_t>& samples_m);
+                                                                  std::vector<int16_t>&& samples_m);
 
     ~ElevationMap();
 

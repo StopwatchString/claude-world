@@ -1,0 +1,39 @@
+// Links data files into the executable (see assets.cpp). Filled in by CMake.
+#if defined(__APPLE__) && defined(__aarch64__)
+#define SEP %%
+#else
+#define SEP ;
+#endif
+
+#if defined(__APPLE__)
+    .section __TEXT,__const
+#define SYM(name) _##name
+#elif defined(_WIN32)
+    .section .rdata,"dr"
+#define SYM(name) name
+#else
+    .section .rodata
+#define SYM(name) name
+#endif
+
+#define EMBED(name, file)          \
+    .globl SYM(name##_begin)      SEP \
+    .globl SYM(name##_end)        SEP \
+    .balign 64                    SEP \
+SYM(name##_begin):                SEP \
+    .incbin file                  SEP \
+SYM(name##_end):                  SEP \
+    .byte 0
+
+#define EMPTY(name)               \
+    .globl SYM(name##_begin)      SEP \
+    .globl SYM(name##_end)        SEP \
+SYM(name##_begin):                SEP \
+SYM(name##_end):                  SEP \
+    .byte 0
+
+@CW_EMBED_LINES@
+
+#if defined(__linux__)
+    .section .note.GNU-stack,"",%progbits
+#endif

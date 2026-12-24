@@ -2,24 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
-#include <format>
-#include <iostream>
-#include <memory>
+#include <utility>
 
 namespace geo {
-
-namespace {
-
-constexpr uint32_t kEtopo1Width = 21601; ///< includes the duplicate +180 column
-constexpr uint32_t kEtopo1Height = 10801;
-
-/// @brief Closes a FILE* on scope exit.
-struct FileCloser {
-    void operator()(std::FILE* f) const { std::fclose(f); }
-};
-
-} // namespace
 
 ElevationMap::ElevationMap() = default;
 ElevationMap::~ElevationMap() = default;
@@ -36,45 +21,18 @@ ElevationMap& ElevationMap::operator=(ElevationMap&& other) noexcept
     return *this;
 }
 
-std::optional<ElevationMap> ElevationMap::load_etopo1(const std::string& path)
-{
-    const std::unique_ptr<std::FILE, FileCloser> file(std::fopen(path.c_str(), "rb"));
-    if (!file) {
-        std::cerr << std::format("elevation: cannot open {}\n", path);
-        return std::nullopt;
-    }
-    std::vector<int16_t> row(kEtopo1Width);
-    std::vector<int16_t> samples;
-    samples.resize(static_cast<size_t>(kEtopo1Width - 1) * kEtopo1Height);
-    for (uint32_t j = 0; j < kEtopo1Height; ++j) {
-        if (std::fread(row.data(), sizeof(int16_t), kEtopo1Width, file.get()) != kEtopo1Width) {
-            std::cerr << std::format("elevation: {} is not a {}x{} int16 grid\n", path, kEtopo1Width,
-                                     kEtopo1Height);
-            return std::nullopt;
-        }
-        // Little-endian on disk, as on every Mac this runs on.
-        std::copy(row.begin(), row.end() - 1, samples.begin() + static_cast<ptrdiff_t>(j) * (kEtopo1Width - 1));
-    }
-    if (std::fgetc(file.get()) != EOF) {
-        std::cerr << std::format("elevation: {} is larger than a {}x{} int16 grid\n", path, kEtopo1Width,
-                                 kEtopo1Height);
-        return std::nullopt;
-    }
-    return from_samples(kEtopo1Width - 1, kEtopo1Height, samples);
-}
-
 std::optional<ElevationMap> ElevationMap::from_samples(const uint32_t width, const uint32_t height,
-                                                       const std::vector<int16_t>& samples_m)
+                                                       std::vector<int16_t>&& samples_m)
 {
     if (width < 2 || height < 2 || samples_m.size() != static_cast<size_t>(width) * height)
         return std::nullopt;
     ElevationMap map;
     map.m_width = width;
     map.m_height = height;
-    map.m_samples.resize(samples_m.size());
-    for (size_t i = 0; i < samples_m.size(); ++i) {
-        map.m_samples[i] = std::max<int16_t>(samples_m[i], 0);
-        map.m_max = std::max(map.m_max, map.m_samples[i]);
+    map.m_samples = std::move(samples_m);
+    for (int16_t& h : map.m_samples) {
+        h = std::max<int16_t>(h, 0);
+        map.m_max = std::max(map.m_max, h);
     }
     return map;
 }

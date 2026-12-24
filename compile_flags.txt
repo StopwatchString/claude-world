@@ -1,7 +1,11 @@
 -xc++
 -std=c++23
 -Isrc
--Ithird_party/metal-cpp
--Ithird_party/steamcontroller-api/include
+-DCW_STEAM_CONTROLLER
+-isystemthird_party/imgui
+-isystemthird_party/stb
+-isystemthird_party/steamcontroller-api/include
+-isystembuild/deps/SDL/include
+-isystembuild/deps/zstd/lib
 -Wall
 -Wextra
